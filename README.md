@@ -46,6 +46,19 @@ flowchart LR
     Exec --> PG
 ```
 
+## Install the CLI
+
+Install the latest prebuilt `hooktap` binary without cloning the repository or installing Go:
+
+```bash
+# macOS / Linux (installs to ~/.local/bin by default; override with INSTALL_DIR)
+curl -fsSL https://hooktap.duckdns.org/install.sh | sh
+```
+
+Prebuilt `.deb`, `.rpm`, and `tar.gz`/`zip` archives (`linux`, `darwin`, `windows` on `amd64`/`arm64`, plus `checksums.txt`) are also published on [GitHub Releases](https://github.com/BurhaanAshraf/HookTap/releases/latest).
+
+> **Default server:** Release binaries default to `https://hooktap.duckdns.org`. When targeting a local self-hosted stack, pass `--server http://localhost:8080` or export `HOOKTAP_SERVER_URL=http://localhost:8080`.
+
 ## Quick Start (Docker Compose + CLI)
 
 ### 1. Start the Full Stack
@@ -64,7 +77,9 @@ curl http://localhost:8080/api/v1/healthz
 
 Open the Web Inspector at **http://localhost:3000** (either click **Create Quick Capture** for an instant anonymous sandbox, or configure GitHub OAuth credentials in `.env` to manage persistent endpoints at `/dashboard`).
 
-### 2. Build the `hooktap` CLI
+### 2. Install or Build the `hooktap` CLI
+
+Use the prebuilt installer above (passing `--server http://localhost:8080` for local Compose), or build from source (defaults to `http://localhost:8080`):
 
 ```bash
 cd cli/hooktap
@@ -74,12 +89,36 @@ go build -o bin/hooktap .
 
 ### 3. Authenticate, Connect & Send a Test Webhook
 
+If you don't already have a local app listening on port `4000`, start a temporary Python receiver in one terminal:
+
+```bash
+python3 - <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8", errors="replace")
+        print(f"POST {self.path}\n{body}\n", flush=True)
+        payload = b'{"ok":true}\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+HTTPServer(("127.0.0.1", 4000), Receiver).serve_forever()
+PY
+```
+
+Then authenticate, open the tunnel, and send a test webhook:
+
 ```bash
 # Authenticate via browser Device Code flow (opens /device)
-./bin/hooktap login
+hooktap login --server http://localhost:8080
 
-# Tunnel webhooks from your endpoint to a local server on port 4000
-./bin/hooktap connect 4000 --endpoint <your-slug>
+# Tunnel webhooks from your endpoint to the local receiver on port 4000
+hooktap connect 4000 --endpoint <your-slug>
 
 # In another terminal, send a webhook to the ingress URL
 curl -X POST http://localhost:8080/in/<your-slug>/webhooks/stripe \

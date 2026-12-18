@@ -9,7 +9,8 @@ import (
 	"strings"
 )
 
-const DefaultServerURL = "http://localhost:8080"
+// DefaultServerURL is the default HookTap server base URL. Release builds override it via -ldflags.
+var DefaultServerURL = "http://localhost:8080"
 
 var ErrNotLoggedIn = errors.New("not logged in")
 

@@ -1,0 +1,59 @@
+version: 2
+
+project_name: hooktap
+
+before:
+  hooks:
+    - cmd: go mod download
+      dir: cli/hooktap
+      env:
+        - GOWORK=off
+
+builds:
+  - id: hooktap
+    dir: cli/hooktap
+    main: .
+    binary: hooktap
+    env:
+      - CGO_ENABLED=0
+      - GOWORK=off
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/hooktap/hooktap/cli/hooktap/cmd.Version={{.Version}}
+      - -X github.com/hooktap/hooktap/cli/hooktap/internal/config.DefaultServerURL=https://hooktap.duckdns.org
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: hooktap
+    ids:
+      - hooktap
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "hooktap_{{ .Os }}_{{ .Arch }}"
+
+nfpms:
+  - id: hooktap
+    ids:
+      - hooktap
+    package_name: hooktap
+    vendor: HookTap
+    homepage: https://hooktap.duckdns.org
+    description: HookTap — Webhook Tunnel, Live Inspector & Replay CLI
+    formats:
+      - deb
+      - rpm
+
+checksum:
+  name_template: "checksums.txt"

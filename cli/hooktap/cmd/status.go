@@ -29,6 +29,7 @@ func runStatus(cmd *cobra.Command, _ []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		if errors.Is(err, config.ErrNotLoggedIn) {
+			fmt.Fprintf(out, "Server: %s\n", resolveServerURL(""))
 			fmt.Fprintln(out, "Not logged in. Run 'hooktap login' to authenticate.")
 			return nil
 		}
