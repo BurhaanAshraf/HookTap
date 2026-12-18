@@ -1,0 +1,21 @@
+# Environment
+.env
+.env.local
+
+# Go binaries & build artifacts
+cli/hooktap/bin/
+services/server/bin/
+*.exe
+*.test
+*.out
+
+# Node / Next.js
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

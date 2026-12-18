@@ -1,0 +1,117 @@
+package config
+
+import (
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+const defaultDevEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// Config holds all runtime configuration loaded from environment variables.
+type Config struct {
+	AppEnv                string
+	ServerPort            string
+	WebOrigin             string
+	IngressBaseURL        string
+	WildcardIngressDomain string
+
+	DatabaseURL   string
+	RedisURL      string
+	MigrationsDir string
+
+	EncryptionKey []byte
+	SessionSecret string
+
+	GitHubClientID     string
+	GitHubClientSecret string
+
+	MaxBodyBytes       int64
+	ForwardTimeoutMS   int
+	BufferMaxEvents    int
+	EventRetentionDays int
+
+	Dispatcher             string
+	SchedulerAPIURL        string
+	SchedulerAPIKey        string
+	SchedulerWebhookSecret string
+	ServerPublicURL        string
+}
+
+// Load reads configuration from environment variables with development defaults.
+func Load() (*Config, error) {
+	appEnv := getEnv("APP_ENV", "development")
+
+	encKeyHex := os.Getenv("ENCRYPTION_KEY")
+	if encKeyHex == "" {
+		if appEnv == "production" {
+			return nil, fmt.Errorf("ENCRYPTION_KEY is required in production")
+		}
+		encKeyHex = defaultDevEncryptionKey
+	}
+	encKey, err := hex.DecodeString(encKeyHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ENCRYPTION_KEY hex: %w", err)
+	}
+	if len(encKey) != 32 {
+		return nil, fmt.Errorf("ENCRYPTION_KEY must be 32 bytes (64 hex chars), got %d bytes", len(encKey))
+	}
+
+	cfg := &Config{
+		AppEnv:                 appEnv,
+		ServerPort:             getEnv("SERVER_PORT", "8080"),
+		WebOrigin:              getEnv("WEB_ORIGIN", "http://localhost:3000"),
+		IngressBaseURL:         getEnv("INGRESS_BASE_URL", "http://localhost:8080"),
+		WildcardIngressDomain:  os.Getenv("WILDCARD_INGRESS_DOMAIN"),
+		DatabaseURL:            getEnv("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable"),
+		RedisURL:               getEnv("REDIS_URL", "redis://redis:6379/0"),
+		MigrationsDir:          getEnv("MIGRATIONS_DIR", "migrations"),
+		EncryptionKey:          encKey,
+		SessionSecret:          getEnv("SESSION_SECRET", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
+		GitHubClientID:         os.Getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret:     os.Getenv("GITHUB_CLIENT_SECRET"),
+		MaxBodyBytes:           getEnvInt64("MAX_BODY_BYTES", 2097152),
+		ForwardTimeoutMS:       getEnvInt("FORWARD_TIMEOUT_MS", 25000),
+		BufferMaxEvents:        getEnvInt("BUFFER_MAX_EVENTS", 500),
+		EventRetentionDays:     getEnvInt("EVENT_RETENTION_DAYS", 7),
+		Dispatcher:             getEnv("DISPATCHER", "redis"),
+		SchedulerAPIURL:        os.Getenv("SCHEDULER_API_URL"),
+		SchedulerAPIKey:        os.Getenv("SCHEDULER_API_KEY"),
+		SchedulerWebhookSecret: getEnv("SCHEDULER_WEBHOOK_SECRET", "dev-webhook-secret"),
+		ServerPublicURL:        getEnv("SERVER_PUBLIC_URL", "http://server:8080"),
+	}
+
+	return cfg, nil
+}
+
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func getEnvInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func getEnvInt64(key string, fallback int64) int64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return n
+}

@@ -1,0 +1,81 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: hooktap
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d hooktap"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: .
+      dockerfile: services/server/Dockerfile
+    ports:
+      - "${SERVER_HOST_PORT:-8080}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SERVER_PORT: ${SERVER_PORT:-8080}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+      INGRESS_BASE_URL: ${INGRESS_BASE_URL:-http://localhost:8080}
+      WILDCARD_INGRESS_DOMAIN: ${WILDCARD_INGRESS_DOMAIN:-}
+      DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      MIGRATIONS_DIR: /app/migrations
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      SESSION_SECRET: ${SESSION_SECRET:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-2097152}
+      FORWARD_TIMEOUT_MS: ${FORWARD_TIMEOUT_MS:-25000}
+      BUFFER_MAX_EVENTS: ${BUFFER_MAX_EVENTS:-500}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-7}
+      DISPATCHER: ${DISPATCHER:-redis}
+      SCHEDULER_WEBHOOK_SECRET: ${SCHEDULER_WEBHOOK_SECRET:-dev-webhook-secret}
+      SERVER_PUBLIC_URL: ${SERVER_PUBLIC_URL:-http://server:8080}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/healthz | grep -q '\"status\":\"ok\"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - "${WEB_HOST_PORT:-3000}:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
+    depends_on:
+      server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
