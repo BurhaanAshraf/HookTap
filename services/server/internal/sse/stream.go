@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/hooktap/hooktap/services/server/internal/auth"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 )
 
@@ -55,13 +56,25 @@ func PublishEvent(ctx context.Context, rdb *redis.Client, endpointID string, sum
 // Stream handles GET /api/v1/endpoints/:id/stream.
 func (h *StreamHandler) Stream(c *gin.Context) {
 	endpointID := c.Param("id")
-	if _, err := h.endpoints.GetEndpointByID(c.Request.Context(), endpointID); err != nil {
+	ep, err := h.endpoints.GetEndpointByID(c.Request.Context(), endpointID)
+	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
 		return
+	}
+	if !ep.IsSandbox {
+		user, ok := auth.UserFromContext(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+			return
+		}
+		if ep.UserID == nil || *ep.UserID != user.ID {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
 	}
 
 	ctx := c.Request.Context()

@@ -1,0 +1,407 @@
+package handler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/hooktap/hooktap/services/server/internal/auth"
+	"github.com/hooktap/hooktap/services/server/internal/crypto"
+	"github.com/hooktap/hooktap/services/server/internal/db"
+)
+
+var (
+	slugRegex     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$`)
+	reservedSlugs = map[string]struct{}{
+		"api":       {},
+		"in":        {},
+		"auth":      {},
+		"ws":        {},
+		"healthz":   {},
+		"dashboard": {},
+		"device":    {},
+		"www":       {},
+		"admin":     {},
+	}
+	validHMACProviders = map[string]struct{}{
+		"none":     {},
+		"github":   {},
+		"stripe":   {},
+		"razorpay": {},
+		"generic":  {},
+	}
+	defaultMaskedHeaders = []string{"authorization", "cookie", "x-api-key"}
+)
+
+// EndpointStore defines persistence operations for Endpoint CRUD.
+type EndpointStore interface {
+	ListEndpointsByUser(ctx context.Context, userID string) ([]*db.Endpoint, error)
+	GetEndpointByID(ctx context.Context, id string) (*db.Endpoint, error)
+	CreateEndpoint(ctx context.Context, p db.CreateEndpointParams) (*db.Endpoint, error)
+	UpdateEndpoint(ctx context.Context, p db.UpdateEndpointParams) (*db.Endpoint, error)
+	DeleteEndpoint(ctx context.Context, id, userID string) error
+}
+
+// EndpointResponse is the public API DTO; it never exposes encrypted_hmac_secret or plaintext secret.
+type EndpointResponse struct {
+	ID                string     `json:"id"`
+	Slug              string     `json:"slug"`
+	Name              string     `json:"name"`
+	IngressURL        string     `json:"ingress_url"`
+	IsSandbox         bool       `json:"is_sandbox"`
+	OfflineStatusCode int16      `json:"offline_status_code"`
+	HMACProvider      string     `json:"hmac_provider"`
+	HMACHeaderName    *string    `json:"hmac_header_name,omitempty"`
+	HasHMACSecret     bool       `json:"has_hmac_secret"`
+	RedactJSONPaths   []string   `json:"redact_json_paths"`
+	MaskedHeaders     []string   `json:"masked_headers"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// EndpointsHandler handles authenticated Endpoint CRUD.
+type EndpointsHandler struct {
+	store          EndpointStore
+	cipher         *crypto.Cipher
+	ingressBaseURL string
+}
+
+// NewEndpointsHandler creates an EndpointsHandler.
+func NewEndpointsHandler(store EndpointStore, cipher *crypto.Cipher, ingressBaseURL string) *EndpointsHandler {
+	return &EndpointsHandler{
+		store:          store,
+		cipher:         cipher,
+		ingressBaseURL: strings.TrimRight(ingressBaseURL, "/"),
+	}
+}
+
+func (h *EndpointsHandler) toDTO(ep *db.Endpoint) EndpointResponse {
+	redact := ep.RedactJSONPaths
+	if redact == nil {
+		redact = []string{}
+	}
+	masked := ep.MaskedHeaders
+	if masked == nil {
+		masked = []string{}
+	}
+	return EndpointResponse{
+		ID:                ep.ID,
+		Slug:              ep.Slug,
+		Name:              ep.Name,
+		IngressURL:        fmt.Sprintf("%s/in/%s", h.ingressBaseURL, ep.Slug),
+		IsSandbox:         ep.IsSandbox,
+		OfflineStatusCode: ep.OfflineStatusCode,
+		HMACProvider:      ep.HMACProvider,
+		HMACHeaderName:    ep.HMACHeaderName,
+		HasHMACSecret:     len(ep.EncryptedHMACSecret) > 0,
+		RedactJSONPaths:   redact,
+		MaskedHeaders:     masked,
+		ExpiresAt:         ep.ExpiresAt,
+		CreatedAt:         ep.CreatedAt,
+		UpdatedAt:         ep.UpdatedAt,
+	}
+}
+
+// List handles GET /api/v1/endpoints.
+func (h *EndpointsHandler) List(c *gin.Context) {
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	eps, err := h.store.ListEndpointsByUser(c.Request.Context(), user.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list endpoints"})
+		return
+	}
+
+	out := make([]EndpointResponse, 0, len(eps))
+	for _, ep := range eps {
+		out = append(out, h.toDTO(ep))
+	}
+	c.JSON(http.StatusOK, gin.H{"endpoints": out})
+}
+
+// Create handles POST /api/v1/endpoints.
+func (h *EndpointsHandler) Create(c *gin.Context) {
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	var req struct {
+		Name              string   `json:"name"`
+		Slug              string   `json:"slug"`
+		OfflineStatusCode *int16   `json:"offline_status_code"`
+		HMACProvider      string   `json:"hmac_provider"`
+		HMACHeaderName    *string  `json:"hmac_header_name"`
+		HMACSecret        *string  `json:"hmac_secret"`
+		RedactJSONPaths   []string `json:"redact_json_paths"`
+		MaskedHeaders     []string `json:"masked_headers"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
+		return
+	}
+
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if slug == "" {
+		randHex, err := crypto.RandomTokenHex(6)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate slug"})
+			return
+		}
+		slug = "ep-" + randHex
+	} else if err := validateSlug(slug); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	offlineCode := int16(202)
+	if req.OfflineStatusCode != nil {
+		if *req.OfflineStatusCode != 202 && *req.OfflineStatusCode != 503 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "offline_status_code must be 202 or 503"})
+			return
+		}
+		offlineCode = *req.OfflineStatusCode
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.HMACProvider))
+	if provider == "" {
+		provider = "none"
+	}
+	if _, valid := validHMACProviders[provider]; !valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid hmac_provider"})
+		return
+	}
+
+	var encSecret []byte
+	if req.HMACSecret != nil && *req.HMACSecret != "" {
+		var err error
+		encSecret, err = h.cipher.Encrypt([]byte(*req.HMACSecret))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt hmac_secret"})
+			return
+		}
+	}
+
+	masked := req.MaskedHeaders
+	if masked == nil {
+		masked = defaultMaskedHeaders
+	}
+
+	ep, err := h.store.CreateEndpoint(c.Request.Context(), db.CreateEndpointParams{
+		UserID:              user.ID,
+		Slug:                slug,
+		Name:                name,
+		OfflineStatusCode:   offlineCode,
+		HMACProvider:        provider,
+		HMACHeaderName:      normalizeOptionalHeader(req.HMACHeaderName),
+		EncryptedHMACSecret: encSecret,
+		RedactJSONPaths:     req.RedactJSONPaths,
+		MaskedHeaders:       masked,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrSlugTaken) {
+			c.JSON(http.StatusConflict, gin.H{"error": "slug is already taken"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create endpoint"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, h.toDTO(ep))
+}
+
+// GetByID handles GET /api/v1/endpoints/:id.
+func (h *EndpointsHandler) GetByID(c *gin.Context) {
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	ep, err := h.store.GetEndpointByID(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		return
+	}
+	if ep.IsSandbox || ep.UserID == nil || *ep.UserID != user.ID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, h.toDTO(ep))
+}
+
+// Patch handles PATCH /api/v1/endpoints/:id.
+// hmac_secret uses *string semantics: omitted (nil) preserves existing secret, explicit "" clears it.
+func (h *EndpointsHandler) Patch(c *gin.Context) {
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	ep, err := h.store.GetEndpointByID(ctx, c.Param("id"))
+	if err != nil || ep.IsSandbox || ep.UserID == nil || *ep.UserID != user.ID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		return
+	}
+
+	var req struct {
+		Name              *string  `json:"name"`
+		OfflineStatusCode *int16   `json:"offline_status_code"`
+		HMACProvider      *string  `json:"hmac_provider"`
+		HMACHeaderName    *string  `json:"hmac_header_name"`
+		HMACSecret        *string  `json:"hmac_secret"`
+		RedactJSONPaths   []string `json:"redact_json_paths"`
+		MaskedHeaders     []string `json:"masked_headers"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+
+	name := ep.Name
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "name cannot be empty"})
+			return
+		}
+		name = trimmed
+	}
+
+	offlineCode := ep.OfflineStatusCode
+	if req.OfflineStatusCode != nil {
+		if *req.OfflineStatusCode != 202 && *req.OfflineStatusCode != 503 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "offline_status_code must be 202 or 503"})
+			return
+		}
+		offlineCode = *req.OfflineStatusCode
+	}
+
+	provider := ep.HMACProvider
+	if req.HMACProvider != nil {
+		p := strings.ToLower(strings.TrimSpace(*req.HMACProvider))
+		if _, valid := validHMACProviders[p]; !valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid hmac_provider"})
+			return
+		}
+		provider = p
+	}
+
+	headerName := ep.HMACHeaderName
+	if req.HMACHeaderName != nil {
+		headerName = normalizeOptionalHeader(req.HMACHeaderName)
+	}
+
+	// *string semantics: nil preserves existing secret, "" clears it, non-empty encrypts new secret.
+	encSecret := ep.EncryptedHMACSecret
+	if req.HMACSecret != nil {
+		if *req.HMACSecret == "" {
+			encSecret = nil
+		} else {
+			var encErr error
+			encSecret, encErr = h.cipher.Encrypt([]byte(*req.HMACSecret))
+			if encErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt hmac_secret"})
+				return
+			}
+		}
+	}
+
+	redactPaths := ep.RedactJSONPaths
+	if req.RedactJSONPaths != nil {
+		redactPaths = req.RedactJSONPaths
+	}
+
+	maskedHeaders := ep.MaskedHeaders
+	if req.MaskedHeaders != nil {
+		maskedHeaders = req.MaskedHeaders
+	}
+
+	updated, err := h.store.UpdateEndpoint(ctx, db.UpdateEndpointParams{
+		ID:                  ep.ID,
+		UserID:              user.ID,
+		Name:                name,
+		OfflineStatusCode:   offlineCode,
+		HMACProvider:        provider,
+		HMACHeaderName:      headerName,
+		EncryptedHMACSecret: encSecret,
+		RedactJSONPaths:     redactPaths,
+		MaskedHeaders:       maskedHeaders,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update endpoint"})
+		return
+	}
+
+	c.JSON(http.StatusOK, h.toDTO(updated))
+}
+
+// Delete handles DELETE /api/v1/endpoints/:id.
+func (h *EndpointsHandler) Delete(c *gin.Context) {
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	if err := h.store.DeleteEndpoint(c.Request.Context(), c.Param("id"), user.ID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		return
+	}
+
+	c.Status(http.StatusNoContent)
+}
+
+func validateSlug(slug string) error {
+	if !slugRegex.MatchString(slug) {
+		return errors.New("slug must be 3-63 lowercase DNS-safe characters (a-z, 0-9, internal hyphens)")
+	}
+	if _, blocked := reservedSlugs[slug]; blocked {
+		return fmt.Errorf("slug %q is reserved", slug)
+	}
+	return nil
+}
+
+func normalizeOptionalHeader(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*v)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}

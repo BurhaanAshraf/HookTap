@@ -26,6 +26,8 @@ type Config struct {
 
 	GitHubClientID     string
 	GitHubClientSecret string
+	GitHubCallbackURL  string
+	DevLoginBypass     bool
 
 	MaxBodyBytes       int64
 	ForwardTimeoutMS   int
@@ -71,6 +73,8 @@ func Load() (*Config, error) {
 		SessionSecret:          getEnv("SESSION_SECRET", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
 		GitHubClientID:         os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret:     os.Getenv("GITHUB_CLIENT_SECRET"),
+		GitHubCallbackURL:      getEnv("GITHUB_CALLBACK_URL", getEnv("INGRESS_BASE_URL", "http://localhost:8080")+"/api/v1/auth/github/callback"),
+		DevLoginBypass:         appEnv == "test" && os.Getenv("DEV_LOGIN_BYPASS") == "true",
 		MaxBodyBytes:           getEnvInt64("MAX_BODY_BYTES", 2097152),
 		ForwardTimeoutMS:       getEnvInt("FORWARD_TIMEOUT_MS", 25000),
 		BufferMaxEvents:        getEnvInt("BUFFER_MAX_EVENTS", 500),

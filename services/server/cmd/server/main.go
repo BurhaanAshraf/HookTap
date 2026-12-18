@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/hooktap/hooktap/services/server/internal/auth"
 	"github.com/hooktap/hooktap/services/server/internal/config"
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
@@ -27,7 +28,8 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	if _, err := crypto.NewCipher(cfg.EncryptionKey); err != nil {
+	cipher, err := crypto.NewCipher(cfg.EncryptionKey)
+	if err != nil {
 		log.Fatalf("init crypto cipher: %v", err)
 	}
 
@@ -66,10 +68,20 @@ func main() {
 	repo := db.NewRepository(pool)
 	rateLimiter := ingress.NewRedisRateLimiter(rdb)
 	publisher := ingress.NewRedisEventPublisher(rdb)
+	ghClient := auth.NewHTTPGitHubClient(cfg.GitHubClientID, cfg.GitHubClientSecret)
 
+	authHandler := auth.NewHandler(repo, cipher, ghClient, auth.Options{
+		AppEnv:            cfg.AppEnv,
+		WebOrigin:         cfg.WebOrigin,
+		SessionSecret:     cfg.SessionSecret,
+		GitHubClientID:    cfg.GitHubClientID,
+		GitHubCallbackURL: cfg.GitHubCallbackURL,
+		DevLoginBypass:    cfg.DevLoginBypass,
+	})
 	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
+	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL)
 	eventsHandler := handler.NewEventsHandler(repo)
 	sseHandler := sse.NewStreamHandler(repo, rdb)
 
@@ -87,9 +99,36 @@ func main() {
 	{
 		v1.GET("/healthz", healthHandler.Healthz)
 		v1.POST("/sandbox", sandboxHandler.Create)
-		v1.GET("/endpoints/:id/stream", sseHandler.Stream)
-		v1.GET("/endpoints/:id/events", eventsHandler.ListByEndpoint)
-		v1.GET("/events/:id", eventsHandler.GetByID)
+
+		// Auth (GitHub OAuth + CLI Device Code)
+		authGroup := v1.Group("/auth")
+		{
+			authGroup.GET("/github/login", authHandler.GitHubLogin)
+			authGroup.GET("/github/callback", authHandler.GitHubCallback)
+			authGroup.POST("/logout", authHandler.Logout)
+			authGroup.GET("/me", authHandler.RequireAuth(), authHandler.Me)
+			authGroup.POST("/device/start", authHandler.DeviceStart)
+			authGroup.POST("/device/approve", authHandler.RequireSession(), authHandler.DeviceApprove)
+			authGroup.POST("/device/poll", authHandler.DevicePoll)
+			if cfg.AppEnv == "test" && cfg.DevLoginBypass {
+				authGroup.POST("/dev-login", authHandler.DevLogin)
+			}
+		}
+
+		// Authenticated Endpoint CRUD
+		endpointsGroup := v1.Group("/endpoints", authHandler.RequireAuth())
+		{
+			endpointsGroup.GET("", endpointsHandler.List)
+			endpointsGroup.POST("", endpointsHandler.Create)
+			endpointsGroup.GET("/:id", endpointsHandler.GetByID)
+			endpointsGroup.PATCH("/:id", endpointsHandler.Patch)
+			endpointsGroup.DELETE("/:id", endpointsHandler.Delete)
+		}
+
+		// Events & SSE (public for sandbox endpoints; owner-only for user endpoints)
+		v1.GET("/endpoints/:id/stream", authHandler.OptionalAuth(), sseHandler.Stream)
+		v1.GET("/endpoints/:id/events", authHandler.OptionalAuth(), eventsHandler.ListByEndpoint)
+		v1.GET("/events/:id", authHandler.OptionalAuth(), eventsHandler.GetByID)
 	}
 
 	srv := &http.Server{

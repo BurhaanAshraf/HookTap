@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -10,16 +11,24 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/hooktap/hooktap/services/server/internal/auth"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 )
 
+// EventStore defines persistence operations required by EventsHandler.
+type EventStore interface {
+	GetEndpointByID(ctx context.Context, id string) (*db.Endpoint, error)
+	ListEvents(ctx context.Context, f db.EventFilter) ([]db.EventSummary, int, error)
+	GetEventByID(ctx context.Context, id string) (*db.Event, *db.Endpoint, error)
+}
+
 // EventsHandler serves captured event listing and detail endpoints.
 type EventsHandler struct {
-	repo *db.Repository
+	repo EventStore
 }
 
 // NewEventsHandler creates an EventsHandler.
-func NewEventsHandler(repo *db.Repository) *EventsHandler {
+func NewEventsHandler(repo EventStore) *EventsHandler {
 	return &EventsHandler{repo: repo}
 }
 
@@ -28,12 +37,17 @@ func (h *EventsHandler) ListByEndpoint(c *gin.Context) {
 	ctx := c.Request.Context()
 	endpointID := c.Param("id")
 
-	if _, err := h.repo.GetEndpointByID(ctx, endpointID); err != nil {
+	ep, err := h.repo.GetEndpointByID(ctx, endpointID)
+	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+		return
+	}
+
+	if !authorizeEndpointAccess(c, ep) {
 		return
 	}
 
@@ -82,6 +96,10 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		return
 	}
 
+	if !authorizeEndpointAccess(c, ep) {
+		return
+	}
+
 	maskedSet := make(map[string]struct{}, len(ep.MaskedHeaders))
 	for _, hName := range ep.MaskedHeaders {
 		maskedSet[strings.ToLower(strings.TrimSpace(hName))] = struct{}{}
@@ -126,6 +144,22 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		"received_at":     ev.ReceivedAt,
 		"expires_at":      ev.ExpiresAt,
 	})
+}
+
+func authorizeEndpointAccess(c *gin.Context, ep *db.Endpoint) bool {
+	if ep.IsSandbox {
+		return true
+	}
+	user, ok := auth.UserFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return false
+	}
+	if ep.UserID == nil || *ep.UserID != user.ID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		return false
+	}
+	return true
 }
 
 func parseIntQuery(c *gin.Context, key string, fallback int) int {

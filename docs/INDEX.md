@@ -6,9 +6,10 @@ Read this file first in every session, then open **only** the files relevant to 
 - `docs/agent/progress.md` — Chunk 0–6 status, verified command outputs, known TODOs/drift.
 - `docs/agent/architecture.md` — Monorepo layout, services, Docker/host ports, active endpoints, Next.js & CLI structure.
 - `docs/agent/data-and-redis.md` — PostgreSQL schema/migrations, `db.Repository` methods, Redis rate-limit keys & SSE Pub/Sub channel.
-- `docs/agent/security-and-hmac.md` — AES-256-GCM/SHA-256 crypto, raw-byte capture, hop-by-hop stripping, header masking, sandbox rate limits.
+- `docs/agent/security-and-hmac.md` — AES-256-GCM/SHA-256 crypto, GitHub OAuth, CLI Device Code flow, endpoint ownership, raw-byte capture & header masking.
 - `docs/agent/gotchas.md` — Host port conflicts, `NEXT_PUBLIC_API_URL` build-arg invariant, binary search safety, SSE subscribe race guard, `go.work`.
 
 ## Chunk Debrief Notes (`docs/notes/`)
 - `docs/notes/chunk-0-foundation.md` — Human debrief for Chunk 0 (monorepo skeleton, Docker Compose, schema, crypto, healthz, web & CLI shells).
 - `docs/notes/chunk-1-ingress-and-sse.md` — Human debrief for Chunk 1 (L7 ingress, raw-byte capture, Redis rate limiting, SSE streaming, Quick Capture Sandbox).
+- `docs/notes/chunk-2-auth-and-endpoints.md` — Human debrief for Chunk 2 (GitHub OAuth, CLI Device-Code flow, Endpoint CRUD, ownership isolation, `/device` & `/dashboard`).

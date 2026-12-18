@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createSandbox,
@@ -188,6 +189,25 @@ export default function QuickCaptureSandbox() {
 
   return (
     <section className="mx-auto w-full max-w-6xl px-6 py-10">
+      {/* Top Navigation */}
+      <nav className="mb-8 flex items-center justify-between text-xs">
+        <span className="text-base font-bold text-zinc-100">HookTap</span>
+        <div className="flex items-center gap-3">
+          <Link
+            href="/device"
+            className="rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+          >
+            CLI Login
+          </Link>
+          <Link
+            href="/dashboard"
+            className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-700"
+          >
+            Dashboard
+          </Link>
+        </div>
+      </nav>
+
       {/* Hero Header */}
       <div className="mb-8 flex flex-col items-start justify-between gap-4 border-b border-zinc-800 pb-8 md:flex-row md:items-center">
         <div>

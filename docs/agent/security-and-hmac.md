@@ -1,24 +1,29 @@
-# Security, Crypto & Auth (Chunks 0–1)
+# Security, Crypto & Auth (Chunks 0–2)
 
 ## AES-256-GCM & Token Hashing (`services/server/internal/crypto/aes.go`)
-- `const KeySize = 32`; sentinel errors: `ErrInvalidKeyLength`, `ErrCiphertextTooShort`, `ErrDecryptionFailed`.
-- `NewCipher(key)` / `NewCipherFromHex(hexKey)` — Strictly requires 32-byte key.
-- `(c *Cipher) Encrypt(plaintext)` — Random 12-byte GCM nonce per call (`nonce || ciphertext || tag`).
-- `(c *Cipher) Decrypt(ciphertext)` — Rejects truncated or tampered nonce/ciphertext/tag or wrong key.
-- `HashToken(token)` / `HashTokenHex(token)` — SHA-256 digest for session/CLI/device tokens.
-- `RandomTokenHex(numBytes)` — Cryptographically random hex generator (used for sandbox slugs & tokens).
+- `NewCipher(key)` / `NewCipherFromHex(hexKey)` — 32-byte key required; `Encrypt` prepends random 12-byte GCM nonce (`nonce || ciphertext || tag`); `Decrypt` rejects truncated/tampered data or wrong key.
+- `HashToken(token)` / `HashTokenHex(token)` — SHA-256 digest stored in `sessions.token_hash`, `cli_tokens.token_hash`, `device_codes.device_code_hash`.
+
+## GitHub OAuth & Browser Sessions (`services/server/internal/auth/oauth.go`)
+- **CSRF state cookie (`ht_oauth_state`):** `<nonce>|<base64url(next)>.<hex(HMAC-SHA256(SESSION_SECRET, payload))>`, `HttpOnly`, `SameSite=Lax`, `Path=/`, 10m TTL. Verified via `hmac.Equal` and expired immediately (`MaxAge=-1`) on callback regardless of outcome.
+- **Relative `next` validation:** Must start with `/` and NOT `//`, no `\`/`\r`/`\n`; invalid values fall back to `/dashboard`.
+- **Session cookie (`ht_session`):** 32-byte random hex token (SHA-256 hashed in `sessions`, 7d TTL), `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` enabled on TLS / HTTPS `WEB_ORIGIN` / `production`.
+- **Test-only bypass:** `POST /api/v1/auth/dev-login` mounted strictly when `APP_ENV == "test" && DEV_LOGIN_BYPASS == true`.
+
+## CLI Device Code Flow (`services/server/internal/auth/device.go`)
+- `POST /api/v1/auth/device/start` → 32-byte hex `device_code` + unambiguous 8-char `XXXX-YYYY` `user_code` (15m TTL).
+- `POST /api/v1/auth/device/approve` (`RequireSession`) → normalizes `user_code` (trim+upper), issues `ht_live_<48 hex>`, atomically approves `pending` unexpired row + inserts SHA-256 hash into `cli_tokens` + stores AES-256-GCM ciphertext in `device_codes.issued_token_enc`.
+- `POST /api/v1/auth/device/poll` → atomically transitions `approved → consumed`, wipes `issued_token_enc = NULL`, returns `{ token, github_handle }` exactly once.
+- `POST /api/v1/auth/logout` deletes browser session cookie and/or revokes Bearer CLI token (`revoked_at = now()`).
+
+## Endpoint Ownership, Slug Hygiene & Secret Non-Leakage (`internal/handler/endpoints.go`)
+- Strict ownership (`endpoint.UserID == authUser.ID`) on `/api/v1/endpoints/:id`, `/events`, `/events/:id`, and `/stream` (non-sandbox returns `404` to non-owners, `401` to unauthenticated; sandbox endpoints remain public).
+- Custom slugs validated against `^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$` and blocked against reserved names (`api`, `in`, `auth`, `ws`, `healthz`, `dashboard`, `device`, `www`, `admin`).
+- `hmac_secret` encrypted via AES-256-GCM on create/patch; `PATCH` uses `*string` (`nil` preserves existing secret, `""` clears it); responses expose `has_hmac_secret: bool` only.
 
 ## Raw-Byte Preservation & Header Hygiene (Chunk 1)
-- **Exact raw bytes:** `ingress.Handler` reads `io.LimitReader(c.Request.Body, limit+1)` (`100 KB` sandbox / `MAX_BODY_BYTES` normal) and stores raw bytes directly into `events.raw_body BYTEA` without JSON parsing or re-serialization. Oversized requests fail immediately with `413 Payload Too Large`.
-- **Hop-by-hop stripping (`internal/ingress/headers.go`):** `StripHopByHopHeaders` removes RFC 9110 hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) plus any header names listed in `Connection`.
-- **Display header masking (`internal/handler/events.go`):** `GET /api/v1/events/:id` masks any header in `endpoint.MaskedHeaders` (default `authorization`, `cookie`, `x-api-key`) to `["[MASKED]"]` in the API response while keeping original bytes untouched in Postgres.
-- **Sandbox abuse controls:** `10/hr/IP` sandbox creation limit, `30 req/min/IP` ingress limit (`429` + `Retry-After`), `100 KB` max body (`413`), `100` max stored events, `24h` TTL.
-
-## Key Config & CORS (`internal/config/config.go`, `cmd/server/main.go`)
-- `ENCRYPTION_KEY` required in `production`; validated via `crypto.NewCipher` on startup.
-- `corsMiddleware(cfg.WebOrigin)` echoes `Access-Control-Allow-Origin` only for exact match with `WEB_ORIGIN` (`Credentials: true`).
+- `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KB` sandbox / `2 MB` default), strips RFC 9110 hop-by-hop headers (plus `Connection`-nominated headers), and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id`.
+- CORS middleware echoes explicit `WEB_ORIGIN` + `Access-Control-Allow-Credentials: true` (never `*`).
 
 ## Pending Security Domains
-- GitHub OAuth & CLI Device-Code flow → Chunk 2.
-- HMAC verify/re-sign presets → Chunk 4.
-- JSONPath payload redaction & scheduler webhook HMAC verification → Chunk 6.
+- HMAC verify/re-sign presets → Chunk 4; JSONPath redaction & scheduler webhook HMAC → Chunk 6.
