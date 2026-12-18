@@ -6,8 +6,19 @@
 - **Chunk 2** (GitHub OAuth, CLI Device-Code Auth, Endpoint CRUD): **DONE & VERIFIED**
 - **Chunk 3** (Multiplexed WS Tunnel Hub & `hooktap` CLI): **DONE & VERIFIED**
 - **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): **DONE & VERIFIED**
-- **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): PENDING
+- **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): **DONE & VERIFIED**
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): PENDING
+
+## Chunk 5 Verified Commands & Results
+- `go test -race -count=1 -v ./services/server/...` → `PASS` (zero data races, including new `TestEventsHMACFilterAndUnmaskToggle`: `?hmac_verified=true|false`, `400` on invalid value, default header masking vs. `?unmask=true` + `Cache-Control: no-store`, `401`/`404` ownership isolation).
+- `cd apps/web && npm run lint && npm run typecheck && npm run build` → `PASS` (0 ESLint errors under `eslint-config-next@16.5.2`, 0 TypeScript errors, clean Next.js `16.5.2` standalone build with `/`, `/dashboard`, `/device`, `/endpoints/[id]`).
+- `docker compose up --build -d --wait` → All 4 containers (`postgres`, `redis`, `server`, `web`) rebuilt and healthy.
+- Live Docker (`:3000` web + `:8081` server + `:14000` local server + `hooktap connect`) smoke checks:
+  - `GET /`, `/dashboard`, `/device`, `/endpoints/smoke-id` → all HTTP `200`.
+  - Authenticated SSE stream delivered 2 live `event: webhook` frames without refresh.
+  - `?hmac_verified=true` → `1`, `?hmac_verified=false` → `1`, `?hmac_verified=bad` → `400`.
+  - `GET /events/:id` masked `Authorization` as `[MASKED]`; `?unmask=true` revealed value with `Cache-Control: no-store`.
+  - Replay after flipping `:14000` from `500` → `200` recorded `[manual_replay(200), live(500)]` newest-first for side-by-side diffing.
 
 ## Chunk 4 Verified Commands & Results
 - `go test -race -count=1 -v ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across `auth`, `crypto`, `handler`, `hmac`, `ingress`, `tunnel`, `cli/hooktap/internal/{client,forwarder}`):
@@ -61,4 +72,3 @@
 ## Known Drift / TODOs
 - **Host port overrides (local `.env`):** `docker-compose.yml` defaults remain SPEC ports (`5432`/`6379`/`8080`/`3000`); local gitignored `.env` maps `5433`/`6380`/`8081`/`3000`.
 - **Go directive vs. Docker image:** `go.mod` / `go.work` declare `go 1.27.1` (host toolchain); `services/server/Dockerfile` builds on `golang:1.27.5-alpine`.
-- **ESLint config deferred to Chunk 5:** `apps/web/package.json` defines `"lint": "eslint ."`; install `eslint` + `eslint-config-next` before Chunk 5's Verification Gate.

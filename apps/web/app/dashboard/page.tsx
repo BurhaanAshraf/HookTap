@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   createEndpoint,
   deleteEndpoint,
@@ -32,26 +32,29 @@ export default function DashboardPage() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const me = await getMe();
-      setUser(me);
-      if (me) {
-        const eps = await listEndpoints();
-        setEndpoints(eps);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load dashboard");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    getMe()
+      .then(async (me) => {
+        if (cancelled) return;
+        setUser(me);
+        if (me) {
+          const eps = await listEndpoints();
+          if (!cancelled) setEndpoints(eps);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load dashboard");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -197,8 +200,32 @@ export default function DashboardPage() {
                   className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="text-base font-semibold text-zinc-100">{ep.name}</h2>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <Link
+                        href={`/endpoints/${ep.id}`}
+                        className="text-base font-semibold text-zinc-100 hover:text-emerald-400"
+                      >
+                        {ep.name}
+                      </Link>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] ${
+                          ep.tunnel_online
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-zinc-700 bg-zinc-950 text-zinc-400"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            ep.tunnel_online ? "bg-emerald-400" : "bg-zinc-500"
+                          }`}
+                        />
+                        {ep.tunnel_online ? "ONLINE" : "OFFLINE"}
+                      </span>
+                      {ep.buffered_count > 0 && (
+                        <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+                          buffered: {ep.buffered_count}
+                        </span>
+                      )}
                       <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-400">
                         offline: {ep.offline_status_code}
                       </span>
@@ -221,6 +248,12 @@ export default function DashboardPage() {
                   </div>
 
                   <div className="flex items-center gap-2">
+                    <Link
+                      href={`/endpoints/${ep.id}`}
+                      className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                    >
+                      Open Inspector →
+                    </Link>
                     <button
                       type="button"
                       onClick={() => handleDelete(ep.id)}

@@ -72,6 +72,7 @@ type EventFilter struct {
 	EndpointID    string
 	Method        string
 	DeliveryState string
+	HMACVerified  *bool
 	Query         string
 	Limit         int
 	Offset        int
@@ -197,6 +198,11 @@ func (r *Repository) ListEvents(ctx context.Context, f EventFilter) ([]EventSumm
 	if f.DeliveryState != "" {
 		where = append(where, fmt.Sprintf("delivery_state = $%d", argIdx))
 		args = append(args, f.DeliveryState)
+		argIdx++
+	}
+	if f.HMACVerified != nil {
+		where = append(where, fmt.Sprintf("hmac_verified = $%d", argIdx))
+		args = append(args, *f.HMACVerified)
 		argIdx++
 	}
 	if f.Query != "" {

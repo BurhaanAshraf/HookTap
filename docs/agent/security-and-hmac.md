@@ -1,4 +1,4 @@
-# Security, Crypto, Auth & HMAC (Chunks 0–4)
+# Security, Crypto, Auth & HMAC (Chunks 0–5)
 
 ## AES-256-GCM & Token Hashing (`services/server/internal/crypto/aes.go`)
 - `NewCipher(key)` / `NewCipherFromHex(hexKey)` — 32-byte key required; `Encrypt` prepends random 12-byte GCM nonce (`nonce || ciphertext || tag`); `Decrypt` rejects truncated/tampered data or wrong key.
@@ -22,7 +22,7 @@
 - `hmac_secret` encrypted via AES-256-GCM on create/patch; `PATCH` uses `*string` (`nil` preserves existing secret, `""` clears it); responses expose `has_hmac_secret: bool` only.
 
 ## Raw-Byte Preservation & Header Hygiene (Chunk 1)
-- `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KB` sandbox / `2 MB` default), strips RFC 9110 hop-by-hop headers (plus `Connection`-nominated headers), and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id`.
+- `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KB` sandbox / `2 MB` default), strips RFC 9110 hop-by-hop headers (plus `Connection`-nominated headers), and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id`. Optional `?unmask=true` (strictly gated by `authorizeEndpointAccess`) reveals headers with `Cache-Control: no-store`.
 - CORS middleware echoes explicit `WEB_ORIGIN` + `Access-Control-Allow-Credentials: true` (never `*`).
 
 ## HMAC Verification & Re-Signing (`services/server/internal/hmac/hmac.go`)

@@ -13,6 +13,8 @@ services/server/bin/
 apps/web/node_modules/
 apps/web/.next/
 apps/web/out/
+apps/web/next-env.d.ts
+*.tsbuildinfo
 npm-debug.log*
 
 # OS / Editor

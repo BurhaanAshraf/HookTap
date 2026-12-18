@@ -16,3 +16,4 @@ Read this file first in every session, then open **only** the files relevant to 
 - `docs/notes/chunk-2-auth-and-endpoints.md` — Human debrief for Chunk 2 (GitHub OAuth, CLI Device-Code flow, Endpoint CRUD, ownership isolation, `/device` & `/dashboard`).
 - `docs/notes/chunk-3-tunnel-and-cli.md` — Human debrief for Chunk 3 (Multiplexed WS Tunnel Hub, Redis presence, `delivery_attempts`, and `hooktap` CLI).
 - `docs/notes/chunk-4-buffering-hmac-and-replay.md` — Human debrief for Chunk 4 (Redis offline buffering, reconnect auto-drain, HMAC verify/re-sign, Replay API & CLI).
+- `docs/notes/chunk-5-web-inspector-ui.md` — Human debrief for Chunk 5 (Next.js 16.5.2 Full Web Inspector UI, SSE state management, DiffViewer, ResignModal, ESLint 9).

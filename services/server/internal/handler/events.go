@@ -60,10 +60,26 @@ func (h *EventsHandler) ListByEndpoint(c *gin.Context) {
 		offset = 0
 	}
 
+	var hmacVerified *bool
+	if rawHMAC := strings.TrimSpace(c.Query("hmac_verified")); rawHMAC != "" {
+		switch strings.ToLower(rawHMAC) {
+		case "true":
+			v := true
+			hmacVerified = &v
+		case "false":
+			v := false
+			hmacVerified = &v
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "hmac_verified must be 'true' or 'false'"})
+			return
+		}
+	}
+
 	events, total, err := h.repo.ListEvents(ctx, db.EventFilter{
 		EndpointID:    endpointID,
 		Method:        strings.TrimSpace(c.Query("method")),
 		DeliveryState: strings.TrimSpace(c.Query("delivery_state")),
+		HMACVerified:  hmacVerified,
 		Query:         strings.TrimSpace(c.Query("q")),
 		Limit:         limit,
 		Offset:        offset,
@@ -100,6 +116,11 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		return
 	}
 
+	unmask := strings.EqualFold(strings.TrimSpace(c.Query("unmask")), "true")
+	if unmask {
+		c.Header("Cache-Control", "no-store")
+	}
+
 	maskedSet := make(map[string]struct{}, len(ep.MaskedHeaders))
 	for _, hName := range ep.MaskedHeaders {
 		maskedSet[strings.ToLower(strings.TrimSpace(hName))] = struct{}{}
@@ -109,9 +130,11 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 	maskedApplied := make([]string, 0)
 	for k, vals := range ev.Headers {
 		if _, shouldMask := maskedSet[strings.ToLower(k)]; shouldMask {
-			displayHeaders[k] = []string{"[MASKED]"}
 			maskedApplied = append(maskedApplied, k)
-			continue
+			if !unmask {
+				displayHeaders[k] = []string{"[MASKED]"}
+				continue
+			}
 		}
 		copied := make([]string, len(vals))
 		copy(copied, vals)

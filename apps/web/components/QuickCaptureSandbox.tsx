@@ -91,26 +91,32 @@ export default function QuickCaptureSandbox() {
     }
   }, []);
 
-  // Restore unexpired sandbox from localStorage on mount
+  // Restore unexpired sandbox from localStorage on mount (deferred via microtask to avoid sync setState in effect)
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (!saved) return;
-      const parsed = JSON.parse(saved) as SandboxEndpoint;
-      if (parsed?.id && parsed?.expires_at && new Date(parsed.expires_at).getTime() > Date.now()) {
-        setSandbox(parsed);
-      } else {
-        localStorage.removeItem(STORAGE_KEY);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (!saved) return;
+        const parsed = JSON.parse(saved) as SandboxEndpoint;
+        if (parsed?.id && parsed?.expires_at && new Date(parsed.expires_at).getTime() > Date.now()) {
+          setSandbox(parsed);
+        } else {
+          localStorage.removeItem(STORAGE_KEY);
+        }
+      } catch {
+        // ignore invalid stored state
       }
-    } catch {
-      // ignore invalid stored state
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Load initial events & connect to live SSE stream when sandbox is active
   useEffect(() => {
     if (!sandbox) {
-      setStreamStatus("idle");
       return;
     }
 
@@ -127,7 +133,6 @@ export default function QuickCaptureSandbox() {
         // Endpoint may have expired or server restarted
       });
 
-    setStreamStatus("connecting");
     const source = new EventSource(getStreamURL(sandbox.id));
 
     source.onopen = () => {
@@ -161,11 +166,9 @@ export default function QuickCaptureSandbox() {
   // Fetch full event detail whenever selectedId changes
   useEffect(() => {
     if (!selectedId) {
-      setSelectedDetail(null);
       return;
     }
     let cancelled = false;
-    setDetailLoading(true);
     getEventDetail(selectedId)
       .then((detail) => {
         if (!cancelled) setSelectedDetail(detail);
