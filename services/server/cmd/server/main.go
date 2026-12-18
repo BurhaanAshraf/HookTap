@@ -17,6 +17,8 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 	"github.com/hooktap/hooktap/services/server/internal/handler"
+	"github.com/hooktap/hooktap/services/server/internal/ingress"
+	"github.com/hooktap/hooktap/services/server/internal/sse"
 )
 
 func main() {
@@ -61,14 +63,33 @@ func main() {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
+	repo := db.NewRepository(pool)
+	rateLimiter := ingress.NewRedisRateLimiter(rdb)
+	publisher := ingress.NewRedisEventPublisher(rdb)
+
+	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays)
+	healthHandler := handler.NewHealthHandler(pool, rdb)
+	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
+	eventsHandler := handler.NewEventsHandler(repo)
+	sseHandler := sse.NewStreamHandler(repo, rdb)
+
 	router := gin.New()
 	router.Use(gin.Logger(), gin.Recovery())
 	router.Use(corsMiddleware(cfg.WebOrigin))
+	router.Use(ingress.WildcardSubdomainMiddleware(cfg.WildcardIngressDomain, ingressHandler))
 
-	healthHandler := handler.NewHealthHandler(pool, rdb)
+	// L7 Webhook Ingress
+	router.Any("/in/:slug", ingressHandler.Handle)
+	router.Any("/in/:slug/*subpath", ingressHandler.Handle)
+
+	// REST API & SSE
 	v1 := router.Group("/api/v1")
 	{
 		v1.GET("/healthz", healthHandler.Healthz)
+		v1.POST("/sandbox", sandboxHandler.Create)
+		v1.GET("/endpoints/:id/stream", sseHandler.Stream)
+		v1.GET("/endpoints/:id/events", eventsHandler.ListByEndpoint)
+		v1.GET("/events/:id", eventsHandler.GetByID)
 	}
 
 	srv := &http.Server{

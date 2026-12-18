@@ -3,15 +3,21 @@
 ## Host Port Conflicts on This Machine
 - Ports `5432` (local Postgres), `6379` (local Redis), and `8080` (Docker container `job-scheduler-callback-1`) are already bound on this host.
 - `docker-compose.yml` keeps SPEC defaults (`5432`, `6379`, `8080`, `3000`) via `${*_HOST_PORT:-...}` while local `.env` overrides them to `5433`, `6380`, `8081`, `3000`.
-- **Invariant:** Inside the Docker network, services still talk on container ports (`postgres:5432`, `redis:6379`, `server:8080`, `web:3000`). Only host-side `curl` / `psql` commands use `8081` / `5433` on this machine.
+- **Invariant:** Inside Docker, services communicate on container ports (`postgres:5432`, `redis:6379`, `server:8080`, `web:3000`). Only host-side `curl`/`psql`/browser use `8081`/`5433` on this machine.
 
-## Go Workspace (`go.work`) & Toolchain Version
-- Repo root `go.work` registers `./services/server` and `./cli/hooktap`. **Do not delete `go.work`** — without it, root-level commands like `go test ./services/server/internal/crypto/...` fail because `go.mod` lives inside each subdirectory.
-- Host has `go1.27.1` while Docker builds with `golang:1.27.5-alpine`. Keeping `go 1.27.1` in `go.mod` / `go.work` lets both host `go test`/`go build` and the Docker `1.27.5` builder succeed without forcing a toolchain download on the host.
+## Next.js `NEXT_PUBLIC_API_URL` Must Be a Docker Build Arg
+- Next.js inlines `NEXT_PUBLIC_*` env vars into the client JS bundle during `next build`, not at container runtime.
+- `docker-compose.yml` passes `NEXT_PUBLIC_API_URL` under `web.build.args` and `apps/web/Dockerfile` declares `ARG NEXT_PUBLIC_API_URL` in the `builder` stage. Changing `NEXT_PUBLIC_API_URL` requires rebuilding `web`.
 
-## Migration Idempotency
-- `migrations/0001_init.sql` uses `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, and `db.RunMigrations` tracks applied files in `schema_migrations`. Both automatic startup migration and manual `make migrate` are safe to re-run.
-- When adding future migrations (`0002_*.sql`, etc.), never edit `0001_init.sql` after it has been applied to an existing volume; add a new numbered `.sql` file instead.
+## Binary `raw_body` Search Safety in PostgreSQL
+- `events.raw_body` stores arbitrary binary bytes (not guaranteed valid UTF-8).
+- `db.ListEvents` uses `convert_from(raw_body, 'LATIN1') ILIKE $N` (guarded by `octet_length(raw_body) <= 65536`) instead of `convert_from(raw_body, 'UTF8')` so `q=` searches never crash on non-UTF-8 binary webhook payloads.
 
-## Next.js Standalone Docker Build
-- `apps/web/next.config.ts` sets `output: "standalone"` so `apps/web/Dockerfile` copies `.next/standalone` and `.next/static` and runs `node server.js` on `0.0.0.0:3000`. Keep `HOSTNAME=0.0.0.0` in the runner stage or container healthchecks / host port forwarding will fail.
+## SSE Subscription Race Guard
+- `sse.StreamHandler.Stream` calls `pubsub.Receive(ctx)` before writing `: connected\n\n` so Redis has confirmed the `SUBSCRIBE` before clients consider the stream live.
+
+## Go Workspace (`go.work`), Toolchain & Migration Idempotency
+- Keep `go.work` at repo root so `go test ./services/server/...` works from root.
+- Keep `go 1.27.1` in `go.mod`/`go.work` (host is `1.27.1`, Docker builder is `1.27.5`).
+- Never edit `0001_init.sql` once applied to a volume; add new numbered `*.sql` files.
+- Keep `output: "standalone"` and `HOSTNAME=0.0.0.0` in `apps/web/Dockerfile`.

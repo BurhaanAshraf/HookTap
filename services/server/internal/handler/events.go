@@ -1,0 +1,141 @@
+package handler
+
+import (
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/hooktap/hooktap/services/server/internal/db"
+)
+
+// EventsHandler serves captured event listing and detail endpoints.
+type EventsHandler struct {
+	repo *db.Repository
+}
+
+// NewEventsHandler creates an EventsHandler.
+func NewEventsHandler(repo *db.Repository) *EventsHandler {
+	return &EventsHandler{repo: repo}
+}
+
+// ListByEndpoint handles GET /api/v1/endpoints/:id/events.
+func (h *EventsHandler) ListByEndpoint(c *gin.Context) {
+	ctx := c.Request.Context()
+	endpointID := c.Param("id")
+
+	if _, err := h.repo.GetEndpointByID(ctx, endpointID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+		return
+	}
+
+	limit := parseIntQuery(c, "limit", 50)
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	offset := parseIntQuery(c, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+
+	events, total, err := h.repo.ListEvents(ctx, db.EventFilter{
+		EndpointID:    endpointID,
+		Method:        strings.TrimSpace(c.Query("method")),
+		DeliveryState: strings.TrimSpace(c.Query("delivery_state")),
+		Query:         strings.TrimSpace(c.Query("q")),
+		Limit:         limit,
+		Offset:        offset,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list events"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"events": events,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
+}
+
+// GetByID handles GET /api/v1/events/:id with masked headers for display.
+func (h *EventsHandler) GetByID(c *gin.Context) {
+	ctx := c.Request.Context()
+	eventID := c.Param("id")
+
+	ev, ep, err := h.repo.GetEventByID(ctx, eventID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		return
+	}
+
+	maskedSet := make(map[string]struct{}, len(ep.MaskedHeaders))
+	for _, hName := range ep.MaskedHeaders {
+		maskedSet[strings.ToLower(strings.TrimSpace(hName))] = struct{}{}
+	}
+
+	displayHeaders := make(map[string][]string, len(ev.Headers))
+	maskedApplied := make([]string, 0)
+	for k, vals := range ev.Headers {
+		if _, shouldMask := maskedSet[strings.ToLower(k)]; shouldMask {
+			displayHeaders[k] = []string{"[MASKED]"}
+			maskedApplied = append(maskedApplied, k)
+			continue
+		}
+		copied := make([]string, len(vals))
+		copy(copied, vals)
+		displayHeaders[k] = copied
+	}
+
+	isUTF8 := utf8.Valid(ev.RawBody)
+	bodyText := ""
+	if isUTF8 {
+		bodyText = string(ev.RawBody)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"id":              ev.ID,
+		"endpoint_id":     ev.EndpointID,
+		"method":          ev.Method,
+		"subpath":         ev.Subpath,
+		"query_string":    ev.QueryString,
+		"headers":         displayHeaders,
+		"masked_headers":  maskedApplied,
+		"body":            bodyText,
+		"body_b64":        base64.StdEncoding.EncodeToString(ev.RawBody),
+		"is_binary":       !isUTF8,
+		"body_size_bytes": ev.BodySizeBytes,
+		"content_type":    ev.ContentType,
+		"source_ip":       ev.SourceIP,
+		"hmac_verified":   ev.HMACVerified,
+		"is_redacted":     ev.IsRedacted,
+		"delivery_state":  ev.DeliveryState,
+		"received_at":     ev.ReceivedAt,
+		"expires_at":      ev.ExpiresAt,
+	})
+}
+
+func parseIntQuery(c *gin.Context, key string, fallback int) int {
+	raw := c.Query(key)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return n
+}

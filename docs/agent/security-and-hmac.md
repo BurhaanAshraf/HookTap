@@ -1,26 +1,24 @@
-# Security, Crypto & Auth (Chunk 0)
+# Security, Crypto & Auth (Chunks 0–1)
 
 ## AES-256-GCM & Token Hashing (`services/server/internal/crypto/aes.go`)
-- `const KeySize = 32` (256-bit key).
-- Sentinel errors: `ErrInvalidKeyLength`, `ErrCiphertextTooShort`, `ErrDecryptionFailed`.
-- `crypto.NewCipher(key []byte) (*Cipher, error)` — Rejects any key where `len(key) != 32`.
-- `crypto.NewCipherFromHex(hexKey string) (*Cipher, error)` — Decodes 64-char hex string and calls `NewCipher`.
-- `(c *Cipher) Encrypt(plaintext []byte) ([]byte, error)` — Generates a fresh 12-byte random GCM nonce via `crypto/rand`; returns `nonce || ciphertext || auth_tag`.
-- `(c *Cipher) Decrypt(ciphertext []byte) ([]byte, error)` — Rejects inputs shorter than `nonceSize + overhead` (`ErrCiphertextTooShort`); verifies GCM auth tag and rejects tampered nonce/body/tag or wrong key (`ErrDecryptionFailed`).
-- `crypto.HashToken(token string) []byte` — Returns 32-byte raw SHA-256 digest (for `sessions.token_hash`, `cli_tokens.token_hash`, `device_codes.device_code_hash`).
-- `crypto.HashTokenHex(token string) string` — Lowercase hex-encoded SHA-256 digest.
-- `crypto.RandomTokenHex(numBytes int) (string, error)` — Cryptographically random hex token generator.
+- `const KeySize = 32`; sentinel errors: `ErrInvalidKeyLength`, `ErrCiphertextTooShort`, `ErrDecryptionFailed`.
+- `NewCipher(key)` / `NewCipherFromHex(hexKey)` — Strictly requires 32-byte key.
+- `(c *Cipher) Encrypt(plaintext)` — Random 12-byte GCM nonce per call (`nonce || ciphertext || tag`).
+- `(c *Cipher) Decrypt(ciphertext)` — Rejects truncated or tampered nonce/ciphertext/tag or wrong key.
+- `HashToken(token)` / `HashTokenHex(token)` — SHA-256 digest for session/CLI/device tokens.
+- `RandomTokenHex(numBytes)` — Cryptographically random hex generator (used for sandbox slugs & tokens).
 
-## Key & Secret Config Invariants (`services/server/internal/config/config.go`)
-- `ENCRYPTION_KEY`: Required in `APP_ENV=production` (startup fails if unset); falls back to a fixed 32-byte dev hex key in non-production. Must decode to exactly 32 bytes.
-- `cmd/server/main.go` validates `crypto.NewCipher(cfg.EncryptionKey)` on boot so misconfigured keys fail fast.
-- `SESSION_SECRET`, `SCHEDULER_WEBHOOK_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` are loaded into `Config` (not yet consumed in Chunk 0).
+## Raw-Byte Preservation & Header Hygiene (Chunk 1)
+- **Exact raw bytes:** `ingress.Handler` reads `io.LimitReader(c.Request.Body, limit+1)` (`100 KB` sandbox / `MAX_BODY_BYTES` normal) and stores raw bytes directly into `events.raw_body BYTEA` without JSON parsing or re-serialization. Oversized requests fail immediately with `413 Payload Too Large`.
+- **Hop-by-hop stripping (`internal/ingress/headers.go`):** `StripHopByHopHeaders` removes RFC 9110 hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) plus any header names listed in `Connection`.
+- **Display header masking (`internal/handler/events.go`):** `GET /api/v1/events/:id` masks any header in `endpoint.MaskedHeaders` (default `authorization`, `cookie`, `x-api-key`) to `["[MASKED]"]` in the API response while keeping original bytes untouched in Postgres.
+- **Sandbox abuse controls:** `10/hr/IP` sandbox creation limit, `30 req/min/IP` ingress limit (`429` + `Retry-After`), `100 KB` max body (`413`), `100` max stored events, `24h` TTL.
 
-## CORS Middleware (`services/server/cmd/server/main.go`)
-- `corsMiddleware(cfg.WebOrigin)` — Only echoes `Access-Control-Allow-Origin` when request `Origin == cfg.WebOrigin`, sets `Access-Control-Allow-Credentials: true`, allows `GET, POST, PATCH, PUT, DELETE, OPTIONS` and `Content-Type, Authorization`, and short-circuits `OPTIONS` with `204`.
+## Key Config & CORS (`internal/config/config.go`, `cmd/server/main.go`)
+- `ENCRYPTION_KEY` required in `production`; validated via `crypto.NewCipher` on startup.
+- `corsMiddleware(cfg.WebOrigin)` echoes `Access-Control-Allow-Origin` only for exact match with `WEB_ORIGIN` (`Credentials: true`).
 
 ## Pending Security Domains
 - GitHub OAuth & CLI Device-Code flow → Chunk 2.
-- Raw-byte ingress preservation & header masking → Chunk 1.
 - HMAC verify/re-sign presets → Chunk 4.
 - JSONPath payload redaction & scheduler webhook HMAC verification → Chunk 6.
