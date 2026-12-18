@@ -430,6 +430,15 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 		errCh: make(chan error, 1),
 	}
 
+	// Fast-path reject if tunnel was already closed/superseded so we don't win a random
+	// select coin flip and enqueue a dead frame onto sendCh.
+	select {
+	case <-tc.closedCh:
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected before send")
+		return &ForwardResult{Attempt: att}, ErrTunnelOffline
+	default:
+	}
+
 	select {
 	case tc.sendCh <- frame:
 	case <-tc.closedCh:
@@ -695,7 +704,19 @@ func (tc *tunnelConn) writeLoop() {
 	defer tc.wg.Done()
 
 	for {
+		// Stop pumping queued frames immediately once failPending closes closedCh
+		// so evicted/superseded connections do not keep writing ahead of Close(4001).
 		select {
+		case <-tc.closedCh:
+			return
+		case <-tc.ctx.Done():
+			return
+		default:
+		}
+
+		select {
+		case <-tc.closedCh:
+			return
 		case <-tc.ctx.Done():
 			return
 		case frame := <-tc.sendCh:

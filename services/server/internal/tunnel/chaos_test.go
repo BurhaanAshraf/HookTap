@@ -443,13 +443,18 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 	}()
 
 	// Wait until CLI #1 is registered.
-	for i := 0; i < 50 && !hub.IsOnline(context.Background(), epID); i++ {
+	onlineDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(onlineDeadline) && !hub.IsOnline(context.Background(), epID) {
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !hub.IsOnline(context.Background(), epID) {
+		t.Fatalf("CLI #1 never became online")
 	}
 
 	// Launch 64 large concurrent forwards (each ~128 KiB) to saturate TCP send buffer & sendCh.
 	bigPayload := base64.StdEncoding.EncodeToString(make([]byte, 128*1024))
 	var wg sync.WaitGroup
+	var errOfflineCount atomic.Int32
 	allDone := make(chan struct{})
 	for i := 0; i < 64; i++ {
 		wg.Add(1)
@@ -457,13 +462,16 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
-			_, _ = hub.Forward(ctx, epID, tunnel.RequestFrame{
+			_, fErr := hub.Forward(ctx, epID, tunnel.RequestFrame{
 				EventID:     fmt.Sprintf("ho-%d", idx),
 				TriggerType: "live",
 				Method:      http.MethodPost,
 				Subpath:     "/big",
 				BodyB64:     bigPayload,
 			})
+			if errors.Is(fErr, tunnel.ErrTunnelOffline) {
+				errOfflineCount.Add(1)
+			}
 		}(i)
 	}
 	go func() {
@@ -471,8 +479,18 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 		close(allDone)
 	}()
 
-	// Give callers a moment to enter sendCh / errCh / respCh waits.
-	time.Sleep(150 * time.Millisecond)
+	// Wait until all 64 forwards have finished marshaling and registered on CLI #1 before
+	// superseding with CLI #2; otherwise, under -race / 2-vCPU contention, late goroutines
+	// can attach to CLI #2 (which never responds) and block for ForwardTimeout.
+	pendingDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(pendingDeadline) && hub.PendingCount(epID) < 64 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hub.PendingCount(epID); got != 64 {
+		t.Fatalf("expected all 64 forwards pending on CLI #1 before supersede, got %d", got)
+	}
+	// Let writeLoop push frames into CLI #1's unread TCP buffer so Close(4001) faces a half-open peer.
+	time.Sleep(50 * time.Millisecond)
 
 	// Supersede with CLI #2 and measure how quickly all 64 blocked callers wake up!
 	startSupersede := time.Now()
@@ -481,6 +499,16 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 		t.Fatalf("dial CLI #2: %v", err)
 	}
 	defer c2.CloseNow()
+	// Drain CLI #2 reads so it handles Close(1001) cleanly during hub.Shutdown without a 5s handshake stall.
+	c2Ctx, c2Cancel := context.WithCancel(context.Background())
+	defer c2Cancel()
+	go func() {
+		for {
+			if _, _, rErr := c2.Read(c2Ctx); rErr != nil {
+				return
+			}
+		}
+	}()
 
 	select {
 	case <-allDone:
@@ -492,6 +520,10 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 		t.Fatalf("H5 stall: blocked forwards hung > 2s waiting for half-open peer Close(4001) handshake")
 	}
 
+	if got := errOfflineCount.Load(); got != 64 {
+		t.Fatalf("expected all 64 superseded forwards to fail with ErrTunnelOffline, got %d", got)
+	}
+
 	// Unblock rawC1 and shut down cleanly.
 	_ = c1.CloseNow()
 	if rawC1 != nil {
@@ -499,7 +531,9 @@ func TestHalfOpenPeerSupersedeWakesBlockedForwardsImmediately(t *testing.T) {
 	}
 	sdCtx, sdCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer sdCancel()
-	_ = hub.Shutdown(sdCtx)
+	if err := hub.Shutdown(sdCtx); err != nil {
+		t.Fatalf("hub shutdown failed: %v", err)
+	}
 }
 
 // TestDrainerForcedShutdownRequeuesInFlightAndSaturationBackoff reproduces H6 & M7:

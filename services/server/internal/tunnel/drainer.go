@@ -148,75 +148,99 @@ func (d *Drainer) drainOnce(endpointID string) {
 	var workersWg sync.WaitGroup
 	var disconnected atomic.Bool
 	var saturated atomic.Bool
-	satStreak := 0
+	var satStreak atomic.Int32
 	first := true
 
-popLoop:
-	for {
-		if disconnected.Load() || d.stopPopCtx.Err() != nil {
-			break
-		}
-		if !d.hub.IsOnline(d.stopPopCtx, endpointID) {
-			break
-		}
-
-		if saturated.Swap(false) {
-			satStreak++
-			backoff := defaultSaturationBackoff * time.Duration(satStreak)
-			if backoff > maxSaturationBackoff {
-				backoff = maxSaturationBackoff
-			}
-			timer := time.NewTimer(backoff)
-			select {
-			case <-timer.C:
-			case <-d.stopPopCtx.Done():
-				timer.Stop()
-				break popLoop
-			}
-		} else {
-			satStreak = 0
-			if !first && d.opts.PaceInterval > 0 {
-				timer := time.NewTimer(d.opts.PaceInterval)
-				select {
-				case <-timer.C:
-				case <-d.stopPopCtx.Done():
-					timer.Stop()
-					break popLoop
-				}
-			}
-		}
-
-		// Acquire bounded concurrency slot (cancellable on Shutdown).
+	sleepCtx := func(ctx context.Context, dur time.Duration) bool {
+		timer := time.NewTimer(dur)
+		defer timer.Stop()
 		select {
-		case sem <- struct{}{}:
-		case <-d.stopPopCtx.Done():
-			break popLoop
+		case <-timer.C:
+			return true
+		case <-ctx.Done():
+			return false
 		}
-
-		if disconnected.Load() || d.stopPopCtx.Err() != nil || !d.hub.IsOnline(d.stopPopCtx, endpointID) {
-			<-sem
-			break
-		}
-
-		eventID, ok, err := d.buffer.Pop(d.stopPopCtx, endpointID)
-		if err != nil || !ok {
-			<-sem
-			break
-		}
-		first = false
-
-		workersWg.Add(1)
-		go func(evID string) {
-			defer workersWg.Done()
-			defer func() { <-sem }()
-			d.deliverOne(endpointID, evID, &disconnected, &saturated)
-		}(eventID)
 	}
 
-	workersWg.Wait()
+	backoffOnSaturation := func() bool {
+		streak := int(satStreak.Add(1))
+		backoff := defaultSaturationBackoff * time.Duration(streak)
+		if backoff > maxSaturationBackoff {
+			backoff = maxSaturationBackoff
+		}
+		return sleepCtx(d.stopPopCtx, backoff)
+	}
+
+	for {
+	popLoop:
+		for {
+			if disconnected.Load() || d.stopPopCtx.Err() != nil {
+				break
+			}
+			if !d.hub.IsOnline(d.stopPopCtx, endpointID) {
+				break
+			}
+
+			// Acquire a concurrency slot BEFORE inspecting saturation/popping so when workers are full
+			// we observe the completed worker's saturated/disconnected signal rather than double-popping.
+			select {
+			case sem <- struct{}{}:
+			case <-d.stopPopCtx.Done():
+				break popLoop
+			}
+
+			if disconnected.Load() || d.stopPopCtx.Err() != nil || !d.hub.IsOnline(d.stopPopCtx, endpointID) {
+				<-sem
+				break
+			}
+
+			if saturated.Swap(false) {
+				<-sem
+				if !backoffOnSaturation() {
+					break popLoop
+				}
+				continue
+			}
+
+			if !first && d.opts.PaceInterval > 0 {
+				<-sem
+				if !sleepCtx(d.stopPopCtx, d.opts.PaceInterval) {
+					break popLoop
+				}
+				first = true // pace delay already satisfied for the upcoming pop
+				continue
+			}
+
+			eventID, ok, err := d.buffer.Pop(d.stopPopCtx, endpointID)
+			if err != nil || !ok {
+				<-sem
+				break
+			}
+			first = false
+
+			workersWg.Add(1)
+			go func(evID string) {
+				defer workersWg.Done()
+				defer func() { <-sem }()
+				d.deliverOne(endpointID, evID, &disconnected, &saturated, &satStreak)
+			}(eventID)
+		}
+
+		workersWg.Wait()
+
+		// If in-flight workers hit ErrTunnelSaturated and re-queued items after Pop saw an empty queue,
+		// back off cleanly and resume draining instead of exiting with stranded events.
+		if !disconnected.Load() && d.stopPopCtx.Err() == nil && d.hub.IsOnline(d.stopPopCtx, endpointID) && saturated.Swap(false) {
+			if backoffOnSaturation() {
+				first = true
+				continue
+			}
+		}
+		return
+	}
 }
 
-func (d *Drainer) deliverOne(endpointID, eventID string, disconnected, saturated *atomic.Bool) {
+func (d *Drainer) deliverOne(endpointID, eventID string, disconnected, saturated *atomic.Bool, satStreak *atomic.Int32) {
 	ev, _, err := d.events.GetEventByID(d.workCtx, eventID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -251,10 +275,12 @@ func (d *Drainer) deliverOne(endpointID, eventID string, disconnected, saturated
 			return
 		}
 		// Timeout or localhost network error: Hub.Forward recorded the buffer_drain attempt.
+		satStreak.Store(0)
 		d.updateStateAndPublish(ev, "failed")
 		return
 	}
 
+	satStreak.Store(0)
 	state := "delivered"
 	if res.AttemptStatus != "success" {
 		state = "failed"
