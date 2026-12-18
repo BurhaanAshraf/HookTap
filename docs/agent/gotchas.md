@@ -16,6 +16,12 @@
 ## SSE Subscription Race Guard
 - `sse.StreamHandler.Stream` calls `pubsub.Receive(ctx)` before writing `: connected\n\n` so Redis has confirmed the `SUBSCRIBE` before clients consider the stream live.
 
+## `coder/websocket` Invariants (Chunk 3)
+- **32 KiB default read limit:** `coder/websocket` defaults `SetReadLimit` to `32768` bytes. Both server (`Hub.ServeWS`) and CLI (`TunnelClient`) MUST call `conn.SetReadLimit(MaxWireFrameBytes(maxBodyBytes))` immediately after `Accept`/`Dial` or payloads `> ~24 KiB` fail with `StatusMessageTooBig (1009)`.
+- **Send Close code BEFORE canceling `Read` context:** Canceling a context passed to `coder/websocket` `Conn.Read` aborts the connection immediately, losing custom close codes (`4001`/`1001`/`1000`). Always call `conn.Close(code, reason)` BEFORE `tc.cancel()`.
+- **Dead-peer teardown (`CloseNow`):** On ping timeout or write error, never call `conn.Close(1001, ...)` (it blocks up to 5s waiting for a close-ack from a dead peer). Call `conn.CloseNow()` to evict zombies immediately.
+- **Shutdown ordering:** `http.Server.Shutdown` does not close hijacked WebSocket connections; `main.go` must call `tunnelHub.Shutdown(shutdownCtx)` before `srv.Shutdown(shutdownCtx)`.
+
 ## Go Workspace (`go.work`), Toolchain & Migration Idempotency
 - Keep `go.work` at repo root so `go test ./services/server/...` works from root.
 - Keep `go 1.27.1` in `go.mod`/`go.work` (host is `1.27.1`, Docker builder is `1.27.5`).

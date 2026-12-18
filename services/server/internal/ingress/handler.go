@@ -2,6 +2,7 @@ package ingress
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/hooktap/hooktap/services/server/internal/db"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
+	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
 
 const (
@@ -34,6 +36,16 @@ type Store interface {
 // EventPublisher publishes captured event summaries for live SSE subscribers.
 type EventPublisher interface {
 	PublishEvent(ctx context.Context, endpointID string, summary db.EventSummary) error
+}
+
+// TunnelForwarder forwards captured webhook requests over an active CLI WebSocket tunnel.
+type TunnelForwarder interface {
+	Forward(ctx context.Context, endpointID string, reqFrame tunnel.RequestFrame) (*tunnel.ForwardResult, error)
+}
+
+// DeliveryStateUpdater updates an event's delivery_state after forwarding completes.
+type DeliveryStateUpdater interface {
+	UpdateEventDeliveryState(ctx context.Context, eventID, state string) error
 }
 
 // RedisEventPublisher publishes event summaries via Redis Pub/Sub.
@@ -55,6 +67,8 @@ type Handler struct {
 	store              Store
 	limiter            RateLimiter
 	publisher          EventPublisher
+	forwarder          TunnelForwarder
+	stateUpdater       DeliveryStateUpdater
 	maxBodyBytes       int64
 	eventRetentionDays int
 }
@@ -74,6 +88,13 @@ func NewHandler(store Store, limiter RateLimiter, publisher EventPublisher, maxB
 		maxBodyBytes:       maxBodyBytes,
 		eventRetentionDays: eventRetentionDays,
 	}
+}
+
+// WithTunnelForwarder attaches a WebSocket TunnelForwarder and delivery state updater for non-sandbox endpoints.
+func (h *Handler) WithTunnelForwarder(forwarder TunnelForwarder, stateUpdater DeliveryStateUpdater) *Handler {
+	h.forwarder = forwarder
+	h.stateUpdater = stateUpdater
+	return h
 }
 
 // Handle routes ANY /in/:slug and ANY /in/:slug/*subpath.
@@ -194,27 +215,137 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		return
 	}
 
-	if h.publisher != nil {
-		summary := db.EventSummary{
-			ID:            ev.ID,
-			EndpointID:    ev.EndpointID,
-			Method:        ev.Method,
-			Subpath:       ev.Subpath,
-			QueryString:   ev.QueryString,
-			BodySizeBytes: ev.BodySizeBytes,
-			ContentType:   ev.ContentType,
-			SourceIP:      ev.SourceIP,
-			HMACVerified:  ev.HMACVerified,
-			IsRedacted:    ev.IsRedacted,
-			DeliveryState: ev.DeliveryState,
-			ReceivedAt:    ev.ReceivedAt,
-		}
-		_ = h.publisher.PublishEvent(ctx, ep.ID, summary)
+	// Quick Capture sandboxes (or ingress without a tunnel hub) remain capture-only.
+	if ep.IsSandbox || h.forwarder == nil {
+		h.publishSummary(ctx, ep.ID, ev)
+		c.Header("X-HookTap-Event-Id", ev.ID)
+		c.JSON(http.StatusOK, gin.H{
+			"status":   "captured",
+			"event_id": ev.ID,
+		})
+		return
 	}
 
+	// Non-sandbox user endpoint: forward live through the active CLI tunnel.
+	// tunnel.Hub.Forward is the single owner of recording delivery_attempts for every outcome.
+	reqFrame := tunnel.RequestFrame{
+		Type:        tunnel.FrameTypeHTTPRequest,
+		EventID:     ev.ID,
+		TriggerType: "live",
+		Method:      ev.Method,
+		Subpath:     ev.Subpath,
+		QueryString: ev.QueryString,
+		Headers:     ev.Headers,
+		BodyB64:     base64.StdEncoding.EncodeToString(ev.RawBody),
+	}
+
+	res, fwdErr := h.forwarder.Forward(ctx, ep.ID, reqFrame)
+	if fwdErr != nil {
+		h.handleForwardError(c, ctx, ep, ev, fwdErr)
+		return
+	}
+
+	newState := "delivered"
+	if res.AttemptStatus != "success" {
+		newState = "failed"
+	}
+	ev.DeliveryState = newState
+	h.updateDeliveryState(ctx, ev.ID, newState)
+	h.publishSummary(ctx, ep.ID, ev)
+
+	// Write sanitized response headers and exact raw response body back to the external webhook caller.
+	outHeaders := c.Writer.Header()
+	for k, vals := range res.Headers {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		for _, v := range vals {
+			outHeaders.Add(k, v)
+		}
+	}
+	outHeaders.Set("X-HookTap-Event-Id", ev.ID)
+	statusCode := res.StatusCode
+	if statusCode < 100 || statusCode > 599 {
+		statusCode = http.StatusOK
+	}
+	c.Writer.WriteHeader(statusCode)
+	if len(res.Body) > 0 && c.Request.Method != http.MethodHead && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {
+		_, _ = c.Writer.Write(res.Body)
+	}
+}
+
+func (h *Handler) handleForwardError(c *gin.Context, ctx context.Context, ep *db.Endpoint, ev *db.Event, fwdErr error) {
 	c.Header("X-HookTap-Event-Id", ev.ID)
-	c.JSON(http.StatusOK, gin.H{
-		"status":   "captured",
-		"event_id": ev.ID,
-	})
+
+	switch {
+	case errors.Is(fwdErr, tunnel.ErrTunnelOffline):
+		// Chunk 3 offline behavior (Chunk 4 upgrades this branch to Redis offline buffering).
+		h.publishSummary(ctx, ep.ID, ev)
+		code := int(ep.OfflineStatusCode)
+		if code != http.StatusAccepted && code != http.StatusServiceUnavailable {
+			code = http.StatusAccepted
+		}
+		c.Header("X-HookTap-Status", "offline")
+		c.JSON(code, gin.H{
+			"status":   "offline",
+			"event_id": ev.ID,
+		})
+	case errors.Is(fwdErr, tunnel.ErrForwardTimeout):
+		ev.DeliveryState = "failed"
+		h.updateDeliveryState(ctx, ev.ID, "failed")
+		h.publishSummary(ctx, ep.ID, ev)
+		c.JSON(http.StatusGatewayTimeout, gin.H{
+			"error":    "gateway timeout waiting for local tunnel target",
+			"event_id": ev.ID,
+		})
+	case errors.Is(fwdErr, tunnel.ErrTunnelSaturated):
+		ev.DeliveryState = "failed"
+		h.updateDeliveryState(ctx, ev.ID, "failed")
+		h.publishSummary(ctx, ep.ID, ev)
+		c.Header("Retry-After", "1")
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":    "tunnel saturated: max concurrent requests exceeded",
+			"event_id": ev.ID,
+		})
+	default:
+		ev.DeliveryState = "failed"
+		h.updateDeliveryState(ctx, ev.ID, "failed")
+		h.publishSummary(ctx, ep.ID, ev)
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error":    "bad gateway: local tunnel forward failed",
+			"event_id": ev.ID,
+		})
+	}
+}
+
+func (h *Handler) updateDeliveryState(ctx context.Context, eventID, state string) {
+	if h.stateUpdater == nil {
+		return
+	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = h.stateUpdater.UpdateEventDeliveryState(saveCtx, eventID, state)
+}
+
+func (h *Handler) publishSummary(ctx context.Context, endpointID string, ev *db.Event) {
+	if h.publisher == nil {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	summary := db.EventSummary{
+		ID:            ev.ID,
+		EndpointID:    ev.EndpointID,
+		Method:        ev.Method,
+		Subpath:       ev.Subpath,
+		QueryString:   ev.QueryString,
+		BodySizeBytes: ev.BodySizeBytes,
+		ContentType:   ev.ContentType,
+		SourceIP:      ev.SourceIP,
+		HMACVerified:  ev.HMACVerified,
+		IsRedacted:    ev.IsRedacted,
+		DeliveryState: ev.DeliveryState,
+		ReceivedAt:    ev.ReceivedAt,
+	}
+	_ = h.publisher.PublishEvent(pubCtx, endpointID, summary)
 }

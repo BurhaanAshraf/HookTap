@@ -1,0 +1,98 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/hooktap/hooktap/cli/hooktap/internal/client"
+	"github.com/hooktap/hooktap/cli/hooktap/internal/config"
+)
+
+var loginCmd = &cobra.Command{
+	Use:   "login",
+	Short: "Authenticate the CLI via browser Device Code flow",
+	RunE:  runLogin,
+}
+
+func init() {
+	rootCmd.AddCommand(loginCmd)
+}
+
+func runLogin(cmd *cobra.Command, _ []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	savedServer := ""
+	if existing, err := config.Load(); err == nil {
+		savedServer = existing.ServerURL
+	}
+	serverURL := resolveServerURL(savedServer)
+
+	rest := client.NewRESTClient(serverURL, "")
+	started, err := rest.DeviceStart(ctx)
+	if err != nil {
+		return fmt.Errorf("start device login against %s: %w", serverURL, err)
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "\nTo authenticate HookTap CLI, open this URL in your browser:\n")
+	fmt.Fprintf(out, "  %s\n\n", started.VerificationURL)
+	fmt.Fprintf(out, "Enter code: %s\n\n", started.UserCode)
+	fmt.Fprintf(out, "Waiting for approval...\n")
+
+	interval := time.Duration(started.IntervalSec) * time.Second
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	deadline := time.Now().Add(time.Duration(started.ExpiresIn) * time.Second)
+	if started.ExpiresIn <= 0 {
+		deadline = time.Now().Add(15 * time.Minute)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.New("login canceled")
+		case <-ticker.C:
+			if time.Now().After(deadline) {
+				return errors.New("device code expired — run 'hooktap login' again")
+			}
+
+			res, err := rest.DevicePoll(ctx, started.DeviceCode)
+			if err != nil {
+				if errors.Is(err, client.ErrAuthPending) {
+					continue
+				}
+				if errors.Is(err, client.ErrTokenExpired) {
+					return errors.New("device code expired — run 'hooktap login' again")
+				}
+				if errors.Is(err, client.ErrAccessDenied) {
+					return errors.New("login request was denied")
+				}
+				return err
+			}
+
+			cfg := &config.Config{
+				ServerURL:    serverURL,
+				Token:        res.Token,
+				GitHubHandle: res.GitHubHandle,
+			}
+			if err := config.Save(cfg); err != nil {
+				return fmt.Errorf("save CLI credentials: %w", err)
+			}
+
+			cfgPath, _ := config.Path()
+			fmt.Fprintf(out, "Logged in as @%s (saved to %s)\n", res.GitHubHandle, cfgPath)
+			return nil
+		}
+	}
+}

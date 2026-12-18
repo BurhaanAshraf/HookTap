@@ -48,6 +48,12 @@ type EndpointStore interface {
 	DeleteEndpoint(ctx context.Context, id, userID string) error
 }
 
+// TunnelStatusChecker queries live CLI tunnel online/offline presence.
+type TunnelStatusChecker interface {
+	IsOnline(ctx context.Context, endpointID string) bool
+	OnlineMap(ctx context.Context, endpointIDs []string) map[string]bool
+}
+
 // EndpointResponse is the public API DTO; it never exposes encrypted_hmac_secret or plaintext secret.
 type EndpointResponse struct {
 	ID                string     `json:"id"`
@@ -55,6 +61,7 @@ type EndpointResponse struct {
 	Name              string     `json:"name"`
 	IngressURL        string     `json:"ingress_url"`
 	IsSandbox         bool       `json:"is_sandbox"`
+	TunnelOnline      bool       `json:"tunnel_online"`
 	OfflineStatusCode int16      `json:"offline_status_code"`
 	HMACProvider      string     `json:"hmac_provider"`
 	HMACHeaderName    *string    `json:"hmac_header_name,omitempty"`
@@ -71,6 +78,7 @@ type EndpointsHandler struct {
 	store          EndpointStore
 	cipher         *crypto.Cipher
 	ingressBaseURL string
+	tunnelStatus   TunnelStatusChecker
 }
 
 // NewEndpointsHandler creates an EndpointsHandler.
@@ -82,7 +90,13 @@ func NewEndpointsHandler(store EndpointStore, cipher *crypto.Cipher, ingressBase
 	}
 }
 
-func (h *EndpointsHandler) toDTO(ep *db.Endpoint) EndpointResponse {
+// WithTunnelStatus attaches a live TunnelStatusChecker to populate tunnel_online fields.
+func (h *EndpointsHandler) WithTunnelStatus(checker TunnelStatusChecker) *EndpointsHandler {
+	h.tunnelStatus = checker
+	return h
+}
+
+func (h *EndpointsHandler) toDTO(ep *db.Endpoint, online bool) EndpointResponse {
 	redact := ep.RedactJSONPaths
 	if redact == nil {
 		redact = []string{}
@@ -97,6 +111,7 @@ func (h *EndpointsHandler) toDTO(ep *db.Endpoint) EndpointResponse {
 		Name:              ep.Name,
 		IngressURL:        fmt.Sprintf("%s/in/%s", h.ingressBaseURL, ep.Slug),
 		IsSandbox:         ep.IsSandbox,
+		TunnelOnline:      online,
 		OfflineStatusCode: ep.OfflineStatusCode,
 		HMACProvider:      ep.HMACProvider,
 		HMACHeaderName:    ep.HMACHeaderName,
@@ -123,9 +138,18 @@ func (h *EndpointsHandler) List(c *gin.Context) {
 		return
 	}
 
+	var onlineMap map[string]bool
+	if h.tunnelStatus != nil && len(eps) > 0 {
+		ids := make([]string, len(eps))
+		for i, ep := range eps {
+			ids[i] = ep.ID
+		}
+		onlineMap = h.tunnelStatus.OnlineMap(c.Request.Context(), ids)
+	}
+
 	out := make([]EndpointResponse, 0, len(eps))
 	for _, ep := range eps {
-		out = append(out, h.toDTO(ep))
+		out = append(out, h.toDTO(ep, onlineMap[ep.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"endpoints": out})
 }
@@ -225,7 +249,7 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusCreated, h.toDTO(ep))
+	c.JSON(http.StatusCreated, h.toDTO(ep, false))
 }
 
 // GetByID handles GET /api/v1/endpoints/:id.
@@ -250,7 +274,11 @@ func (h *EndpointsHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, h.toDTO(ep))
+	online := false
+	if h.tunnelStatus != nil {
+		online = h.tunnelStatus.IsOnline(c.Request.Context(), ep.ID)
+	}
+	c.JSON(http.StatusOK, h.toDTO(ep, online))
 }
 
 // Patch handles PATCH /api/v1/endpoints/:id.
@@ -362,7 +390,11 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, h.toDTO(updated))
+	online := false
+	if h.tunnelStatus != nil {
+		online = h.tunnelStatus.IsOnline(ctx, updated.ID)
+	}
+	c.JSON(http.StatusOK, h.toDTO(updated, online))
 }
 
 // Delete handles DELETE /api/v1/endpoints/:id.

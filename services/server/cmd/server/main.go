@@ -20,6 +20,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/handler"
 	"github.com/hooktap/hooktap/services/server/internal/ingress"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
+	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
 
 func main() {
@@ -70,6 +71,12 @@ func main() {
 	publisher := ingress.NewRedisEventPublisher(rdb)
 	ghClient := auth.NewHTTPGitHubClient(cfg.GitHubClientID, cfg.GitHubClientSecret)
 
+	presenceStore := tunnel.NewRedisPresenceStore(rdb)
+	tunnelHub := tunnel.NewHub(repo, repo, presenceStore, tunnel.HubOptions{
+		ForwardTimeout: time.Duration(cfg.ForwardTimeoutMS) * time.Millisecond,
+		MaxBodyBytes:   cfg.MaxBodyBytes,
+	})
+
 	authHandler := auth.NewHandler(repo, cipher, ghClient, auth.Options{
 		AppEnv:            cfg.AppEnv,
 		WebOrigin:         cfg.WebOrigin,
@@ -78,10 +85,12 @@ func main() {
 		GitHubCallbackURL: cfg.GitHubCallbackURL,
 		DevLoginBypass:    cfg.DevLoginBypass,
 	})
-	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays)
+	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays).
+		WithTunnelForwarder(tunnelHub, repo)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
-	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL)
+	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).
+		WithTunnelStatus(tunnelHub)
 	eventsHandler := handler.NewEventsHandler(repo)
 	sseHandler := sse.NewStreamHandler(repo, rdb)
 
@@ -93,6 +102,9 @@ func main() {
 	// L7 Webhook Ingress
 	router.Any("/in/:slug", ingressHandler.Handle)
 	router.Any("/in/:slug/*subpath", ingressHandler.Handle)
+
+	// Multiplexed CLI WebSocket Tunnel
+	router.GET("/ws/tunnel", tunnelHub.ServeWS)
 
 	// REST API & SSE
 	v1 := router.Group("/api/v1")
@@ -149,6 +161,9 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := tunnelHub.Shutdown(shutdownCtx); err != nil {
+		log.Printf("tunnel hub shutdown error: %v", err)
+	}
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 		os.Exit(1)

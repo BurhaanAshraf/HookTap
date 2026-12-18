@@ -4,10 +4,29 @@
 - **Chunk 0** (Monorepo Skeleton, Docker Compose, Schema, Crypto, Healthz, Web/CLI Shells): **DONE & VERIFIED**
 - **Chunk 1** (L7 Ingress, Raw-Byte Capture, SSE Stream, Quick Capture Sandbox): **DONE & VERIFIED**
 - **Chunk 2** (GitHub OAuth, CLI Device-Code Auth, Endpoint CRUD): **DONE & VERIFIED**
-- **Chunk 3** (Multiplexed WS Tunnel Hub & `hooktap` CLI): PENDING
+- **Chunk 3** (Multiplexed WS Tunnel Hub & `hooktap` CLI): **DONE & VERIFIED**
 - **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): PENDING
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): PENDING
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): PENDING
+
+## Chunk 3 Verified Commands & Results
+- `go test -race -count=1 -v ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across `auth`, `crypto`, `ingress`, `tunnel`, `cli/hooktap/internal/client`, `cli/hooktap/internal/forwarder`):
+  - `TestTunnelMultiplexingNoHeadOfLineBlocking` — 20 concurrent requests (1×`2s` slow, 19×`10ms` fast); #2–#20 finished `< 200ms`, 20 `live`/`success` attempts recorded, `0` pending leaked.
+  - `TestTunnelForwardTimeoutCleansPendingMap` — hung target returned `ErrForwardTimeout` (`504`), recorded `status='timeout'`, `0` pending leaked.
+  - `TestTunnelDuplicateCLISupersedesWith4001` — CLI #1 closed with `4001`, in-flight forward woke immediately, CLI #2 presence key preserved (compare-and-delete) & forwarding succeeded.
+  - `TestTunnelAuthAndOwnershipCloseCodes` — missing `?endpoint=` → HTTP `400`; invalid token → WS `4002`; unowned/sandbox endpoint → WS `4003`.
+  - `TestTunnelConcurrencyCapAndBodySizeCap` — `MaxInFlightPerTunnel=2` fast-failed 3rd request (`ErrTunnelSaturated`), `256 KiB` binary payload round-tripped intact, oversized response rejected (`ErrResponseTooLarge`).
+  - `TestTunnelHeartbeatPingPongAndTimeout` — healthy peer refreshed presence TTL; stalled peer evicted promptly via `CloseNow()`.
+  - `TestTunnelGracefulShutdownNoGoroutineLeaks` — `Hub.Shutdown` sent `1001`, unblocked in-flight forwards, cleared presence, goroutines returned to baseline.
+  - `TestIngressUserEndpointTunnelForwarding` — verified `200`/`500` pass-through + `delivery_state`, `504` timeout, `503` saturation + `Retry-After: 1`, `502` local error, offline `202`/`503` + `X-HookTap-Status: offline`.
+  - `cli/hooktap/internal/client` & `forwarder` — verified 20-request multiplexing on 16 workers, queue saturation keeping Ping alive, fatal stop on `4001`/`4002`/`4003`, transient reconnect, `DisableCompression` raw gzip preservation, non-redirect preservation, response cap, and clean `1000` shutdown.
+- `cd cli/hooktap && go build -o bin/hooktap . && ./bin/hooktap --version` → `hooktap version 0.1.0-dev`.
+- `docker compose up --build -d --wait` → All 4 containers (`postgres`, `redis`, `server`, `web`) rebuilt and healthy.
+- Live Docker (`:8081`) + CLI + local echo server (`:14000`) smoke checks:
+  - `hooktap status` showed `OFFLINE` → offline `POST /in/<slug>/offline-check` returned `202` + `X-HookTap-Status: offline` + `tunnel_offline` attempt.
+  - `hooktap connect 14000` auto-selected single endpoint, set Redis `tunnel:online:<id>` (`TTL=44s`), `hooktap status` showed `ONLINE`.
+  - `curl -X POST http://localhost:8081/in/<slug>/test?env=smoke -d '{"hello":"world"}'` returned `200` + `{"hello":"world"}` from `:14000`; Postgres confirmed `events.delivery_state='delivered'` and `delivery_attempts` (`trigger_type='live'`, `status='success'`, `response_status_code=200`).
+  - `SIGINT` cleanly closed CLI and removed Redis `tunnel:online:<id>`; `hooktap logout` revoked token (`revoked_at IS NOT NULL`) and removed local config.
 
 ## Chunk 2 Verified Commands & Results
 - `go test -race -v ./services/server/...` → `PASS` (zero data races across `internal/auth`, `internal/crypto`, `internal/ingress`):

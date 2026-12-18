@@ -3,6 +3,8 @@ package ingress
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/hooktap/hooktap/services/server/internal/db"
+	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
 
 type memoryStore struct {
@@ -60,6 +63,18 @@ func (s *memoryStore) InsertEvent(_ context.Context, ev *db.Event) error {
 	copied.RawBody = append([]byte(nil), ev.RawBody...)
 	s.events = append(s.events, &copied)
 	return nil
+}
+
+func (s *memoryStore) UpdateEventDeliveryState(_ context.Context, eventID, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ev := range s.events {
+		if ev.ID == eventID {
+			ev.DeliveryState = state
+			return nil
+		}
+	}
+	return db.ErrNotFound
 }
 
 type memoryLimiter struct {
@@ -265,4 +280,182 @@ func TestWildcardSubdomainMiddleware(t *testing.T) {
 	if len(store.events) != 1 || store.events[0].Subpath != "/webhooks/github" {
 		t.Fatalf("unexpected captured event via wildcard: %+v", store.events)
 	}
+}
+
+type stubForwarder struct {
+	fn func(ctx context.Context, endpointID string, reqFrame tunnel.RequestFrame) (*tunnel.ForwardResult, error)
+}
+
+func (f *stubForwarder) Forward(ctx context.Context, endpointID string, reqFrame tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+	return f.fn(ctx, endpointID, reqFrame)
+}
+
+func TestIngressUserEndpointTunnelForwarding(t *testing.T) {
+	userID := "usr-1"
+	ep202 := &db.Endpoint{
+		ID:                "ep-user-1",
+		UserID:            &userID,
+		Slug:              "stripe-dev",
+		Name:              "Stripe Dev",
+		IsSandbox:         false,
+		OfflineStatusCode: 202,
+	}
+	ep503 := &db.Endpoint{
+		ID:                "ep-user-2",
+		UserID:            &userID,
+		Slug:              "strict-dev",
+		Name:              "Strict Dev",
+		IsSandbox:         false,
+		OfflineStatusCode: 503,
+	}
+
+	t.Run("online_200_preserves_raw_bytes_and_headers", func(t *testing.T) {
+		store := newMemoryStore(ep202)
+		pub := &memoryPublisher{}
+		var capturedReq tunnel.RequestFrame
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, endpointID string, reqFrame tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				capturedReq = reqFrame
+				if endpointID != ep202.ID {
+					t.Fatalf("unexpected endpointID: %s", endpointID)
+				}
+				return &tunnel.ForwardResult{
+					StatusCode:    http.StatusCreated,
+					Headers:       map[string][]string{"Content-Type": {"application/json"}, "X-Local": {"yes"}},
+					Body:          []byte(`{"received":true}`),
+					DurationMS:    12,
+					AttemptStatus: "success",
+				}, nil
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), pub, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		rawPayload := []byte(`{ "hello" : "world" }`)
+		req := httptest.NewRequest(http.MethodPost, "/in/stripe-dev/test?a=1", bytes.NewReader(rawPayload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 from local target, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if rec.Body.String() != `{"received":true}` {
+			t.Fatalf("unexpected response body: %q", rec.Body.String())
+		}
+		if rec.Header().Get("X-Local") != "yes" || rec.Header().Get("X-HookTap-Event-Id") == "" {
+			t.Fatalf("missing expected response headers: %v", rec.Header())
+		}
+		decodedReqBody, _ := base64.StdEncoding.DecodeString(capturedReq.BodyB64)
+		if !bytes.Equal(decodedReqBody, rawPayload) {
+			t.Fatalf("forwarded body mismatch: got %q want %q", decodedReqBody, rawPayload)
+		}
+		if store.events[0].DeliveryState != "delivered" {
+			t.Fatalf("expected delivery_state=delivered, got %s", store.events[0].DeliveryState)
+		}
+	})
+
+	t.Run("online_500_returns_local_status_and_marks_failed", func(t *testing.T) {
+		store := newMemoryStore(ep202)
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				return &tunnel.ForwardResult{
+					StatusCode:    http.StatusInternalServerError,
+					Headers:       map[string][]string{"Content-Type": {"text/plain"}},
+					Body:          []byte("boom"),
+					AttemptStatus: "http_error",
+				}, nil
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		req := httptest.NewRequest(http.MethodPost, "/in/stripe-dev", bytes.NewReader([]byte("x")))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError || rec.Body.String() != "boom" {
+			t.Fatalf("expected 500 boom, got %d %q", rec.Code, rec.Body.String())
+		}
+		if store.events[0].DeliveryState != "failed" {
+			t.Fatalf("expected delivery_state=failed, got %s", store.events[0].DeliveryState)
+		}
+	})
+
+	t.Run("timeout_returns_504_and_marks_failed", func(t *testing.T) {
+		store := newMemoryStore(ep202)
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				return nil, tunnel.ErrForwardTimeout
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/in/stripe-dev", nil))
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504, got %d", rec.Code)
+		}
+		if store.events[0].DeliveryState != "failed" {
+			t.Fatalf("expected delivery_state=failed, got %s", store.events[0].DeliveryState)
+		}
+	})
+
+	t.Run("saturated_returns_503_with_retry_after", func(t *testing.T) {
+		store := newMemoryStore(ep202)
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				return nil, tunnel.ErrTunnelSaturated
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/in/stripe-dev", nil))
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 with Retry-After=1, got %d headers=%v", rec.Code, rec.Header())
+		}
+	})
+
+	t.Run("local_error_returns_502", func(t *testing.T) {
+		store := newMemoryStore(ep202)
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				return nil, errors.Join(tunnel.ErrLocalForwardFailed, errors.New("connection refused"))
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/in/stripe-dev", nil))
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d", rec.Code)
+		}
+	})
+
+	t.Run("offline_returns_configured_status_code_and_offline_header", func(t *testing.T) {
+		store := newMemoryStore(ep202, ep503)
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				return nil, tunnel.ErrTunnelOffline
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).WithTunnelForwarder(fwd, store)
+		router := setupRouter(h, "")
+
+		rec202 := httptest.NewRecorder()
+		router.ServeHTTP(rec202, httptest.NewRequest(http.MethodPost, "/in/stripe-dev", nil))
+		if rec202.Code != http.StatusAccepted || rec202.Header().Get("X-HookTap-Status") != "offline" {
+			t.Fatalf("expected 202 with X-HookTap-Status=offline, got %d headers=%v", rec202.Code, rec202.Header())
+		}
+
+		rec503 := httptest.NewRecorder()
+		router.ServeHTTP(rec503, httptest.NewRequest(http.MethodPost, "/in/strict-dev", nil))
+		if rec503.Code != http.StatusServiceUnavailable || rec503.Header().Get("X-HookTap-Status") != "offline" {
+			t.Fatalf("expected 503 with X-HookTap-Status=offline, got %d headers=%v", rec503.Code, rec503.Header())
+		}
+	})
 }
