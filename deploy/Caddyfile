@@ -1,0 +1,37 @@
+# HookTap single-VM production reverse proxy (same-origin HTTPS via automatic Let's Encrypt).
+# Required env: HOOKTAP_DOMAIN (e.g. hooktap.duckdns.org)
+# Optional env: ACME_EMAIL (Let's Encrypt renewal notices; omitted automatically when empty)
+{
+	email "{$ACME_EMAIL}"
+}
+
+{$HOOKTAP_DOMAIN} {
+	# Baseline security headers that stay compatible with Next.js hydration and SSE streams.
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# Route REST API, SSE streams, WebSocket tunnel, and webhook ingress to the Go server.
+	# /internal/jobs/* stays unexposed in single-VM DISPATCHER=redis mode (defense in depth).
+	# If switching to an external DISPATCHER=scheduler over HTTPS, add /internal/jobs/* here.
+	@backend path /api/* /ws/* /in/*
+	handle @backend {
+		reverse_proxy server:8080 {
+			# Disable response buffering so SSE (text/event-stream) flushes immediately.
+			# Caddy natively proxies WebSocket upgrades (/ws/tunnel) and replaces untrusted
+			# incoming X-Forwarded-For with the real client IP by default.
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Serve the Next.js Web Inspector for all other paths on the same origin.
+	handle {
+		reverse_proxy web:3000
+	}
+}

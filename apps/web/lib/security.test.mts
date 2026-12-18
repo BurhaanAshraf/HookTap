@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
-import type { Endpoint, EventDetail } from "./api.ts";
+import {
+  resolveApiBaseUrl,
+  resolvePublicURL,
+  type Endpoint,
+  type EventDetail,
+} from "./api.ts";
 import { buildCurlCommand, shellEscape } from "./curl.ts";
 import {
   MAX_DIFF_BYTES,
@@ -149,5 +154,30 @@ test("computeLineDiff enforces 256 KiB, 2000 line, and 2,000,000 cell caps clean
       ["x-new", "added"],
       ["x-old", "removed"],
     ]
+  );
+});
+
+test("resolveApiBaseUrl and resolvePublicURL support same-origin production and local dev", () => {
+  // Explicit empty string selects same-origin relative /api/... requests (never falls back to :8080)
+  assert.equal(resolveApiBaseUrl(""), "");
+  assert.equal(resolveApiBaseUrl("   "), "");
+  // Unset env var falls back to local dev default
+  assert.equal(resolveApiBaseUrl(undefined), "http://localhost:8080");
+  // Explicit URL strips trailing slashes
+  assert.equal(resolveApiBaseUrl("http://localhost:8081/"), "http://localhost:8081");
+  assert.equal(resolveApiBaseUrl("https://hooktap.duckdns.org///"), "https://hooktap.duckdns.org");
+
+  // Public display / cURL URL resolution
+  assert.equal(
+    resolvePublicURL("/in/stripe-dev", "https://hooktap.duckdns.org"),
+    "https://hooktap.duckdns.org/in/stripe-dev"
+  );
+  assert.equal(
+    resolvePublicURL("https://hooktap.duckdns.org/in/stripe-dev", "https://other.example"),
+    "https://hooktap.duckdns.org/in/stripe-dev"
+  );
+  assert.equal(
+    resolvePublicURL("http://localhost:8081/in/stripe-dev", "http://localhost:3000"),
+    "http://localhost:8081/in/stripe-dev"
   );
 });

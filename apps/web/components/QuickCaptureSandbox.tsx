@@ -7,6 +7,7 @@ import {
   getEventDetail,
   getStreamURL,
   listEndpointEvents,
+  resolvePublicURL,
   type EventDetail,
   type EventSummary,
   type SandboxEndpoint,
@@ -50,15 +51,20 @@ export default function QuickCaptureSandbox() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [prettyBody, setPrettyBody] = useState(true);
 
+  const publicIngressURL = useMemo(
+    () => (sandbox ? resolvePublicURL(sandbox.ingress_url) : ""),
+    [sandbox]
+  );
+
   const curlCommand = useMemo(() => {
-    if (!sandbox) return "";
+    if (!publicIngressURL) return "";
     return [
-      `curl -X POST ${sandbox.ingress_url}/webhook \\`,
+      `curl -X POST ${publicIngressURL}/webhook \\`,
       `  -H "Content-Type: application/json" \\`,
       `  -H "Authorization: Bearer sk_test_demo_secret" \\`,
       `  -d '{"event":"payment.succeeded","amount":4200,"currency":"usd"}'`,
     ].join("\n");
-  }, [sandbox]);
+  }, [publicIngressURL]);
 
   const handleCopy = useCallback(async (text: string, key: string) => {
     try {
@@ -264,11 +270,11 @@ export default function QuickCaptureSandbox() {
                   Ingress URL
                 </span>
                 <code className="rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1 font-mono text-sm text-emerald-300">
-                  {sandbox.ingress_url}
+                  {publicIngressURL}
                 </code>
                 <button
                   type="button"
-                  onClick={() => handleCopy(sandbox.ingress_url, "url")}
+                  onClick={() => handleCopy(publicIngressURL, "url")}
                   className="cursor-pointer rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
                 >
                   {copiedKey === "url" ? "Copied!" : "Copy URL"}

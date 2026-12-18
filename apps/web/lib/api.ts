@@ -1,5 +1,31 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") || "http://localhost:8080";
+export function resolveApiBaseUrl(raw: string | undefined): string {
+  // An explicitly empty NEXT_PUBLIC_API_URL="" selects same-origin relative /api/... requests
+  // behind a reverse proxy (e.g. Caddy); only unset (undefined) falls back to local dev :8080.
+  if (raw === undefined) {
+    return "http://localhost:8080";
+  }
+  return raw.trim().replace(/\/+$/, "");
+}
+
+export const API_BASE_URL = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
+
+/**
+ * Resolves a server-returned display/cURL URL: absolute http(s) URLs pass through unchanged,
+ * while root-relative paths (e.g. "/in/slug") resolve against window.location.origin in the browser.
+ */
+export function resolvePublicURL(raw: string, browserOrigin?: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  const origin =
+    browserOrigin !== undefined
+      ? browserOrigin.replace(/\/+$/, "")
+      : typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin.replace(/\/+$/, "")
+        : "";
+  return origin ? `${origin}${trimmed}` : trimmed;
+}
 
 export class ApiError extends Error {
   status: number;

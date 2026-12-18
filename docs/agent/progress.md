@@ -9,6 +9,7 @@
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): **DONE & VERIFIED**
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): **DONE & VERIFIED**
 - **Adversarial QA & Security Hardening Pass (v1):** **DONE & VERIFIED** (25/25 findings fixed: `C1–C2`, `H1–H8`, `M1–M9`, `L1–L6`)
+- **Single-VM Production Deployment (`t3.micro` + Caddy + GHCR):** **DONE & VERIFIED**
 
 ## Adversarial QA & Stress Verification Results
 - `go vet ./services/server/... ./cli/hooktap/... && go test -race -count=5 ./services/server/... ./cli/hooktap/...` → `PASS` (5 consecutive race runs across all server & CLI packages incl. supersede/drainer/burst chaos, 14-route IDOR matrix, binary/gzip/NUL fidelity, OAuth expiry, config prod guards, CLI terminal sanitization).
@@ -94,12 +95,10 @@
   - `POST /api/v1/auth/dev-login` in `development` → `404`
   - `GET /device` & `GET /dashboard` → `200`
 
-## CI Workflow (`.github/workflows/ci.yml`)
-- **Triggers:** `push` to `main` and `pull_request`, with per-ref `concurrency` (`cancel-in-progress: true`).
-- **Jobs (parallel on `ubuntu-latest`):**
-  - `go-test`: `setup-go@v5` (`go-version-file: go.work`, cached on `services/server/go.sum` + `cli/hooktap/go.sum`) → `go vet`, `go test -race -count=1`, CLI build + `--version`.
-  - `web-check`: `setup-node@v4` (Node `22`, npm cache on `apps/web/package-lock.json`, `NEXT_PUBLIC_API_URL=http://localhost:8081`) → `npm ci`, `npm run lint`, `npm run typecheck`, `npm run build`.
-- **Local parity verified:** YAML parsed cleanly; `go vet`, `go test -race -count=1`, CLI build (`hooktap version 0.1.0-dev`), and `apps/web` `lint` + `typecheck` + `build` all exited `0`.
+## CI & Publish Workflows (`.github/workflows/{ci,publish}.yml`)
+- **`ci.yml`:** `push` to `main` & `pull_request` (`go-test`: `go vet`, `go test -race -count=1`, CLI build; `web-check`: Node `22`, `npm ci`, `lint`, `typecheck`, `build`).
+- **`publish.yml`:** `push` to `main` & `workflow_dispatch`; builds & pushes `linux/amd64` images `ghcr.io/burhaanashraf/hooktap-{server,web}` (`latest`, `sha-<7hex>`) with `NEXT_PUBLIC_API_URL=` same-origin build arg for `web`.
+- **Prod deployment verification:** `go vet` + `go test -race -count=1` (`PASS`), `apps/web` `node --test lib/security.test.mts` (`4/4 PASS` on Node `26.13.1` & `node:22-alpine`), `npm run lint` + `typecheck` + `NEXT_PUBLIC_API_URL="" npm run build` (`PASS`, zero `localhost:8080` in client chunks), `docker compose -f docker-compose.prod.yml config` (`PASS` with & without `.env.prod.example`), `caddy:2-alpine caddy validate` (`PASS` with & without `ACME_EMAIL`).
 
 ## Known Drift / TODOs
 - **Host port overrides (local `.env`):** `docker-compose.yml` defaults remain SPEC ports (`5432`/`6379`/`8080`/`3000`); local gitignored `.env` maps `5433`/`6380`/`8081`/`3000`.

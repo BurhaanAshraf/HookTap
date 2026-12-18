@@ -1,7 +1,7 @@
 # Architecture & Monorepo Layout (Chunks 0–6)
 
 ## Directory Layout
-- `go.work`, `docker-compose.yml`, `Makefile`, `migrations/0001_init.sql`.
+- `go.work`, `docker-compose.yml`, `docker-compose.prod.yml`, `deploy/Caddyfile`, `.env.prod.example`, `.github/workflows/{ci,publish}.yml`, `Makefile`, `migrations/0001_init.sql`.
 - `services/server/` (`module github.com/hooktap/hooktap/services/server`, Gin `v1.12.0`, `coder/websocket v1.8.14`, `pgx/v5`, `go-redis/v9`):
   - `cmd/server/main.go` — Wires `crypto.Cipher`, `db.Repository`, `tunnel.{RedisPresenceStore,RedisBufferStore,Hub,Drainer}`, `dispatcher`, `jobs.{RedisStateStore,Executor,Handler,Worker}`, `auth.Handler`, `ingress.Handler`, `handler.{Health,Sandbox,Endpoints,Events,Replays,Jobs}`, `sse.StreamHandler`; shutdown order: `jobWorker.Shutdown` → `drainer.Shutdown` → `tunnelHub.Shutdown` → `srv.Shutdown`.
   - `internal/config/config.go` — `config.Load()` incl. `GitHubCallbackURL`, `DevLoginBypass`, `MaxBodyBytes`, `ForwardTimeoutMS`, `BufferMaxEvents`, `EventRetentionDays`, `Dispatcher` (`redis`|`scheduler`), `Scheduler*`, `ServerPublicURL` + prod secret validation.
@@ -22,7 +22,7 @@
   - `internal/client/` — `protocol.go`, `rest.go` (incl. `ReplayEvent`), `tunnel.go`, `tunnel_test.go`.
   - `internal/forwarder/` — `forwarder.go` (`DisableCompression: true`), `forwarder_test.go`.
 - `apps/web/` — Next.js `16.5.2`, React `19.x`, TypeScript `5.8`, Tailwind CSS `4.x`, ESLint 9 (`eslint.config.mjs`, `eslint-config-next@16.5.2`), `output: "standalone"`:
-  - `lib/` — `api.ts` (`ApiError`, typed REST/SSE clients with `credentials: "include"`), `curl.ts` (POSIX-escaped cURL generator), `diff.ts` (bounded LCS line & header diff).
+  - `lib/` — `api.ts` (`resolveApiBaseUrl` supporting empty same-origin `NEXT_PUBLIC_API_URL=""` vs. dev `:8080`, `resolvePublicURL`, `ApiError`, typed REST/SSE clients with `credentials: "include"`), `curl.ts` (POSIX-escaped cURL generator), `diff.ts` (bounded LCS line & header diff).
   - `app/` — `page.tsx` (Quick Capture Sandbox), `device/page.tsx` (CLI approval), `dashboard/page.tsx` (endpoints list with live `ONLINE`/`OFFLINE`, `buffered_count`, Inspector link), `endpoints/[id]/page.tsx` (Full Web Inspector Workspace: authenticated `EventSource` SSE, 10s visibility-aware status poll, `j`/`k`/`r`/`/` shortcuts).
   - `components/` — `QuickCaptureSandbox.tsx`, `EventList.tsx`, `EventDetail.tsx` (Request/Attempts & Diff/Settings tabs), `CurlBox.tsx`, `DiffViewer.tsx`, `ResignModal.tsx`, `BurstModal.tsx`.
 
@@ -33,3 +33,9 @@
 - **Authenticated (`RequireAuth` — session cookie OR CLI Bearer token):** `GET /api/v1/auth/me`, `GET/POST /api/v1/endpoints`, `GET/PATCH/DELETE /api/v1/endpoints/:id`, `POST /api/v1/events/:id/replay`, `POST /api/v1/events/:id/schedule-replay`, `POST /api/v1/endpoints/:id/bulk-replay`, `POST /api/v1/events/:id/burst`, `GET /api/v1/jobs/:job_id`.
 - **Sandbox Public / Owner-Only Otherwise (`OptionalAuth`):** `GET /api/v1/endpoints/:id/stream`, `GET /api/v1/endpoints/:id/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/attempts`.
 - **Internal Scheduler Webhooks (HMAC-SHA256 `SCHEDULER_WEBHOOK_SECRET`):** `POST /internal/jobs/replay`, `POST /internal/jobs/burst`, `POST /internal/jobs/retention`.
+
+## Single-VM Production Topology (`docker-compose.prod.yml` + `deploy/Caddyfile`)
+- **Edge Proxy (`caddy:2-alpine`):** Publishes only `80:80` and `443:443`; terminates automatic Let's Encrypt TLS for `{$HOOKTAP_DOMAIN}` (optional `{$ACME_EMAIL}`) with persistent `caddy_data:/data` & `caddy_config:/config` volumes.
+- **Same-Origin Routing:** `/api/*`, `/ws/*`, `/in/*` → `server:8080` (`flush_interval -1` for SSE, native WS upgrade, `X-Real-IP`); all other paths → `web:3000`. `/internal/jobs/*` stays unexposed in default `DISPATCHER=redis` mode.
+- **Network & 1 GiB Tuning:** Private bridge subnet `172.28.0.0/24` locked to `TRUSTED_PROXIES=172.28.0.0/24`; zero host ports on `server`/`web`/`postgres`/`redis`; memory limits + Postgres (`shared_buffers=128MB`, `max_connections=50`), Redis (`--maxmemory 128mb --maxmemory-policy noeviction`), Go (`GOMEMLIMIT=160MiB`), Node (`--max-old-space-size=256`).
+- **Prebuilt Images (`.github/workflows/publish.yml`):** Pushes `linux/amd64` `ghcr.io/burhaanashraf/hooktap-{server,web}` (`latest` + `sha-<7hex>`) on `main` pushes (`web` built with `NEXT_PUBLIC_API_URL=`).

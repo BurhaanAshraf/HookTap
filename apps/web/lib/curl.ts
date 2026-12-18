@@ -1,4 +1,4 @@
-import type { Endpoint, EventDetail } from "./api";
+import { resolvePublicURL, type Endpoint, type EventDetail } from "./api.ts";
 
 const OMIT_HEADERS = new Set([
   "host",
@@ -41,7 +41,7 @@ function encodeUTF8Base64(value: string): string {
  * uses base64 piping whenever payloads are binary or contain NUL/control characters.
  */
 export function buildCurlCommand(endpoint: Endpoint, event: EventDetail): string {
-  const base = stripControlChars(endpoint.ingress_url).replace(/\/+$/, "");
+  const base = stripControlChars(resolvePublicURL(endpoint.ingress_url)).replace(/\/+$/, "");
   const cleanSubpath = stripControlChars(event.subpath || "");
   const subpath = cleanSubpath
     ? cleanSubpath.startsWith("/")

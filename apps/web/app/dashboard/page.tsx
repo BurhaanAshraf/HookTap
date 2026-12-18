@@ -9,6 +9,7 @@ import {
   getMe,
   listEndpoints,
   logout,
+  resolvePublicURL,
   type AuthUser,
   type CreateEndpointPayload,
   type Endpoint,
@@ -105,7 +106,7 @@ export default function DashboardPage() {
 
   async function copyURL(ep: Endpoint) {
     try {
-      await navigator.clipboard.writeText(ep.ingress_url);
+      await navigator.clipboard.writeText(resolvePublicURL(ep.ingress_url));
       setCopiedId(ep.id);
       setTimeout(() => setCopiedId((prev) => (prev === ep.id ? null : prev)), 1500);
     } catch {
@@ -236,7 +237,9 @@ export default function DashboardPage() {
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      <code className="font-mono text-xs text-emerald-300">{ep.ingress_url}</code>
+                      <code className="font-mono text-xs text-emerald-300">
+                        {resolvePublicURL(ep.ingress_url)}
+                      </code>
                       <button
                         type="button"
                         onClick={() => copyURL(ep)}

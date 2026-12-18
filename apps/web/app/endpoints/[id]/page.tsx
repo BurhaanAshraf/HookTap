@@ -16,6 +16,7 @@ import {
   listEndpointEvents,
   listEventAttempts,
   replayEvent,
+  resolvePublicURL,
   type DeliveryAttempt,
   type Endpoint,
   type EventDetail as EventDetailModel,
@@ -514,6 +515,7 @@ function EndpointInspectorWorkspace({ endpointId }: { endpointId: string }) {
   }
 
   const cliCommand = endpoint ? `hooktap connect 3000 --endpoint ${endpoint.slug}` : "";
+  const publicIngressURL = endpoint ? resolvePublicURL(endpoint.ingress_url) : "";
 
   return (
     <main className="mx-auto flex min-h-screen max-w-[1440px] flex-col px-4 py-5 sm:px-6">
@@ -618,11 +620,11 @@ function EndpointInspectorWorkspace({ endpointId }: { endpointId: string }) {
               {/* Copyable Ingress URL */}
               <div className="flex items-center gap-1.5">
                 <code className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-emerald-300">
-                  {endpoint.ingress_url}
+                  {publicIngressURL}
                 </code>
                 <button
                   type="button"
-                  onClick={() => copyText(endpoint.ingress_url, "url")}
+                  onClick={() => copyText(publicIngressURL, "url")}
                   className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
                 >
                   {copiedKey === "url" ? "Copied!" : "Copy URL"}
