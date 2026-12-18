@@ -5,9 +5,25 @@
 - **Chunk 1** (L7 Ingress, Raw-Byte Capture, SSE Stream, Quick Capture Sandbox): **DONE & VERIFIED**
 - **Chunk 2** (GitHub OAuth, CLI Device-Code Auth, Endpoint CRUD): **DONE & VERIFIED**
 - **Chunk 3** (Multiplexed WS Tunnel Hub & `hooktap` CLI): **DONE & VERIFIED**
-- **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): PENDING
+- **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): **DONE & VERIFIED**
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): PENDING
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): PENDING
+
+## Chunk 4 Verified Commands & Results
+- `go test -race -count=1 -v ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across `auth`, `crypto`, `handler`, `hmac`, `ingress`, `tunnel`, `cli/hooktap/internal/{client,forwarder}`):
+  - `TestHMACGoldenVectorsAndTampering` — GitHub, Stripe (multi-`v1`, whitespace trim, numeric `t=`, fresh timestamp re-sign), Razorpay, Generic (empty header guard) verify + re-sign; 1-byte tampering fails.
+  - `TestBufferCapAndOldestEviction` — FIFO + `maxEvents=3` cap retains newest 3 events.
+  - `TestOfflineBufferAndReconnectAutoDrain` — 5 buffered events (+ 1 deleted `db.ErrNotFound` skipped) auto-drained on WS connect with `<= 5` concurrency, `buffer_drain`/`success` rows, `delivery_state='delivered'`, empty buffer.
+  - `TestDrainerMidDrainDisconnectRequeuesAndRetriggersOnSupersede` — `ErrTunnelSaturated` + mid-drain `ErrTunnelOffline` re-queue to head (`LPUSH`) and `retrigger` delivers all 4 events exactly once with zero loss.
+  - `TestDrainerShutdownStopsPopAndCompletesInFlight` — `Drainer.Shutdown` halts new pops while completing in-flight item and leaving remaining 4 buffered.
+  - `TestIngressHMACVerificationAndOfflineBuffering` — valid Stripe raw-byte sig → `hmac_verified=true`, 1-byte tamper → `false`; offline user endpoint returns `202` + `X-HookTap-Status: buffered` + `delivery_state='buffered'`.
+  - `TestReplayEditAndResignStripeAndListAttempts` — original `manual_replay` strips `Content-Length`/hop headers without mutating `delivery_state`; edited Stripe payload with `resign_with_secret: true` verifies cleanly (`edited_replay`); both `edited_body`+`edited_body_b64` → `400`; offline → `409 TUNNEL_OFFLINE`; sandbox → `400`; non-owner → `404`; `/attempts` newest-first.
+- `cd cli/hooktap && go build -o bin/hooktap . && ./bin/hooktap replay --help` → succeeded.
+- `docker compose up --build -d --wait` → All 4 containers (`postgres`, `redis`, `server`, `web`) rebuilt and healthy.
+- Live Docker (`:8081`) + CLI + Stripe-verifying `:14000` server smoke checks:
+  - 5 signed Stripe webhooks while offline → all `202` + `X-HookTap-Status: buffered`, Redis `LLEN=5`, `TTL=604800`.
+  - `hooktap connect 14000` → Redis `LLEN=0`, Postgres confirmed 5 `hmac_verified=t`, `delivery_state='delivered'`, `buffer_drain`/`success` (`200`, `sig_valid: true`).
+  - `hooktap replay <id>` (`manual_replay`) & `hooktap replay <id> --body ... --resign` (`edited_replay`) → both `200 OK` (`sig_valid: true` on edited 35-byte payload); `GET /events/:id/attempts` listed `[edited_replay, manual_replay, buffer_drain]`; offline `hooktap replay <id>` returned `409 TUNNEL_OFFLINE`.
 
 ## Chunk 3 Verified Commands & Results
 - `go test -race -count=1 -v ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across `auth`, `crypto`, `ingress`, `tunnel`, `cli/hooktap/internal/client`, `cli/hooktap/internal/forwarder`):

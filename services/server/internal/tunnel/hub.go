@@ -62,13 +62,14 @@ type HubOptions struct {
 	OnConnect            func(endpointID string) // Optional hook (wired to buffer drain in Chunk 4)
 }
 
-// ForwardResult contains the sanitized HTTP response received from a CLI tunnel.
+// ForwardResult contains the sanitized HTTP response and recorded attempt from a CLI tunnel forward.
 type ForwardResult struct {
 	StatusCode    int
 	Headers       map[string][]string
 	Body          []byte
 	DurationMS    int
 	AttemptStatus string // "success" or "http_error"
+	Attempt       *db.DeliveryAttempt
 }
 
 type outboundFrame struct {
@@ -237,14 +238,14 @@ func (h *Hub) ServeWS(c *gin.Context) {
 		pCancel()
 	}
 
-	if h.opts.OnConnect != nil {
-		h.opts.OnConnect(ep.ID)
-	}
-
 	tc.wg.Add(3)
 	go tc.writeLoop()
 	go tc.readLoop()
 	go tc.pingLoop(h)
+
+	if h.opts.OnConnect != nil {
+		h.opts.OnConnect(ep.ID)
+	}
 
 	tc.wg.Wait()
 
@@ -375,31 +376,31 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 
 	tc := h.getTunnel(endpointID)
 	if tc == nil {
-		h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "no active CLI tunnel connected")
+		// Pre-dispatch offline: let caller handle offline buffering (ingress) or 409 TUNNEL_OFFLINE (replay)
+		// without inserting a spurious tunnel_offline attempt row.
 		return nil, ErrTunnelOffline
 	}
 
 	if reqFrame.RequestID == "" {
 		randHex, err := crypto.RandomTokenHex(16)
 		if err != nil {
-			h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "failed to generate request id")
-			return nil, fmt.Errorf("tunnel: generate request id: %w", err)
+			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "failed to generate request id")
+			return &ForwardResult{Attempt: att}, fmt.Errorf("tunnel: generate request id: %w", err)
 		}
 		reqFrame.RequestID = "req_" + randHex
 	}
 
 	payload, err := json.Marshal(reqFrame)
 	if err != nil {
-		h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "failed to marshal request frame")
-		return nil, fmt.Errorf("tunnel: marshal request frame: %w", err)
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "failed to marshal request frame")
+		return &ForwardResult{Attempt: att}, fmt.Errorf("tunnel: marshal request frame: %w", err)
 	}
 
 	respCh, addErr := tc.registerPending(reqFrame.RequestID, h.opts.MaxInFlightPerTunnel)
 	if addErr != nil {
 		if errors.Is(addErr, ErrTunnelSaturated) {
-			h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "tunnel saturated: max in-flight requests reached")
-		} else {
-			h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel closed before dispatch")
+			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "tunnel saturated: max in-flight requests reached")
+			return &ForwardResult{Attempt: att}, addErr
 		}
 		return nil, addErr
 	}
@@ -416,8 +417,8 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 	select {
 	case tc.sendCh <- frame:
 	case <-tc.ctx.Done():
-		h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected before send")
-		return nil, ErrTunnelOffline
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected before send")
+		return &ForwardResult{Attempt: att}, ErrTunnelOffline
 	case <-forwardCtx.Done():
 		return h.handleForwardCtxDone(ctx, forwardCtx, endpointID, reqFrame.EventID, triggerType, start)
 	}
@@ -425,12 +426,12 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 	select {
 	case writeErr := <-frame.errCh:
 		if writeErr != nil {
-			h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "failed to write request frame to tunnel")
-			return nil, ErrTunnelOffline
+			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "failed to write request frame to tunnel")
+			return &ForwardResult{Attempt: att}, ErrTunnelOffline
 		}
 	case <-tc.ctx.Done():
-		h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected during send")
-		return nil, ErrTunnelOffline
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected during send")
+		return &ForwardResult{Attempt: att}, ErrTunnelOffline
 	case <-forwardCtx.Done():
 		return h.handleForwardCtxDone(ctx, forwardCtx, endpointID, reqFrame.EventID, triggerType, start)
 	}
@@ -438,8 +439,8 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 	select {
 	case resp, ok := <-respCh:
 		if !ok {
-			h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected while awaiting response")
-			return nil, ErrTunnelOffline
+			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected while awaiting response")
+			return &ForwardResult{Attempt: att}, ErrTunnelOffline
 		}
 		return h.processResponse(ctx, endpointID, reqFrame.EventID, triggerType, &resp, start)
 	case <-forwardCtx.Done():
@@ -454,11 +455,11 @@ func (h *Hub) handleForwardCtxDone(
 	start time.Time,
 ) (*ForwardResult, error) {
 	if errors.Is(forwardCtx.Err(), context.DeadlineExceeded) && callerCtx.Err() == nil {
-		h.recordAttempt(callerCtx, endpointID, eventID, triggerType, "timeout", nil, nil, nil, elapsedMS(start), "forward timed out waiting for localhost response")
-		return nil, ErrForwardTimeout
+		att := h.recordAttempt(callerCtx, endpointID, eventID, triggerType, "timeout", nil, nil, nil, elapsedMS(start), "forward timed out waiting for localhost response")
+		return &ForwardResult{Attempt: att}, ErrForwardTimeout
 	}
-	h.recordAttempt(callerCtx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "caller canceled request")
-	return nil, forwardCtx.Err()
+	att := h.recordAttempt(callerCtx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "caller canceled request")
+	return &ForwardResult{Attempt: att}, forwardCtx.Err()
 }
 
 func (h *Hub) processResponse(
@@ -473,8 +474,8 @@ func (h *Hub) processResponse(
 	}
 
 	if resp.Error != "" {
-		h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, resp.Error)
-		return nil, fmt.Errorf("%w: %s", ErrLocalForwardFailed, resp.Error)
+		att := h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, resp.Error)
+		return &ForwardResult{Attempt: att}, fmt.Errorf("%w: %s", ErrLocalForwardFailed, resp.Error)
 	}
 
 	var rawBody []byte
@@ -482,12 +483,12 @@ func (h *Hub) processResponse(
 		var err error
 		rawBody, err = base64.StdEncoding.DecodeString(resp.BodyB64)
 		if err != nil {
-			h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, "invalid base64 response body from CLI")
-			return nil, fmt.Errorf("%w: invalid base64 response body", ErrLocalForwardFailed)
+			att := h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, "invalid base64 response body from CLI")
+			return &ForwardResult{Attempt: att}, fmt.Errorf("%w: invalid base64 response body", ErrLocalForwardFailed)
 		}
 		if int64(len(rawBody)) > h.opts.MaxBodyBytes {
-			h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, "response body exceeds max limit")
-			return nil, ErrResponseTooLarge
+			att := h.recordAttempt(ctx, endpointID, eventID, triggerType, "network_error", nil, nil, nil, dur, "response body exceeds max limit")
+			return &ForwardResult{Attempt: att}, ErrResponseTooLarge
 		}
 	}
 
@@ -498,7 +499,7 @@ func (h *Hub) processResponse(
 		attemptStatus = "http_error"
 	}
 
-	h.recordAttempt(ctx, endpointID, eventID, triggerType, attemptStatus, &statusCode, cleanHeaders, rawBody, dur, "")
+	att := h.recordAttempt(ctx, endpointID, eventID, triggerType, attemptStatus, &statusCode, cleanHeaders, rawBody, dur, "")
 
 	return &ForwardResult{
 		StatusCode:    statusCode,
@@ -506,6 +507,7 @@ func (h *Hub) processResponse(
 		Body:          rawBody,
 		DurationMS:    dur,
 		AttemptStatus: attemptStatus,
+		Attempt:       att,
 	}, nil
 }
 
@@ -517,9 +519,9 @@ func (h *Hub) recordAttempt(
 	respBody []byte,
 	durationMS int,
 	errMsg string,
-) {
+) *db.DeliveryAttempt {
 	if h.attempts == nil || eventID == "" {
-		return
+		return nil
 	}
 	var errPtr *string
 	if errMsg != "" {
@@ -528,7 +530,7 @@ func (h *Hub) recordAttempt(
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
-	_ = h.attempts.InsertDeliveryAttempt(saveCtx, &db.DeliveryAttempt{
+	att := &db.DeliveryAttempt{
 		EventID:            eventID,
 		EndpointID:         endpointID,
 		TriggerType:        triggerType,
@@ -538,7 +540,9 @@ func (h *Hub) recordAttempt(
 		ResponseBody:       respBody,
 		DurationMS:         durationMS,
 		ErrorMessage:       errPtr,
-	})
+	}
+	_ = h.attempts.InsertDeliveryAttempt(saveCtx, att)
+	return att
 }
 
 // Shutdown stops accepting new tunnels, closes all active tunnels with StatusGoingAway (1001),

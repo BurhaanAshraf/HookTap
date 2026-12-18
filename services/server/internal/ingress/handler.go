@@ -15,7 +15,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
+	htmac "github.com/hooktap/hooktap/services/server/internal/hmac"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
@@ -69,6 +71,8 @@ type Handler struct {
 	publisher          EventPublisher
 	forwarder          TunnelForwarder
 	stateUpdater       DeliveryStateUpdater
+	buffer             tunnel.BufferStore
+	cipher             *crypto.Cipher
 	maxBodyBytes       int64
 	eventRetentionDays int
 }
@@ -94,6 +98,18 @@ func NewHandler(store Store, limiter RateLimiter, publisher EventPublisher, maxB
 func (h *Handler) WithTunnelForwarder(forwarder TunnelForwarder, stateUpdater DeliveryStateUpdater) *Handler {
 	h.forwarder = forwarder
 	h.stateUpdater = stateUpdater
+	return h
+}
+
+// WithOfflineBuffer attaches a Redis BufferStore for queueing webhooks when a user endpoint's CLI is offline.
+func (h *Handler) WithOfflineBuffer(buf tunnel.BufferStore) *Handler {
+	h.buffer = buf
+	return h
+}
+
+// WithCipher attaches the AES-256-GCM cipher used to decrypt endpoint HMAC secrets for ingress verification.
+func (h *Handler) WithCipher(cipher *crypto.Cipher) *Handler {
+	h.cipher = cipher
 	return h
 }
 
@@ -196,16 +212,33 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		expiresAt = *ep.ExpiresAt
 	}
 
+	headers := StripHopByHopHeaders(c.Request.Header)
+	var hmacVerified *bool
+	if !ep.IsSandbox && ep.HMACProvider != "" && ep.HMACProvider != htmac.ProviderNone && len(ep.EncryptedHMACSecret) > 0 && h.cipher != nil {
+		if secret, decErr := h.cipher.Decrypt(ep.EncryptedHMACSecret); decErr == nil {
+			headerName := ""
+			if ep.HMACHeaderName != nil {
+				headerName = *ep.HMACHeaderName
+			}
+			verified, vErr := htmac.Verify(ep.HMACProvider, headerName, secret, headers, rawBody)
+			clear(secret)
+			if vErr == nil {
+				hmacVerified = &verified
+			}
+		}
+	}
+
 	ev := &db.Event{
 		EndpointID:    ep.ID,
 		Method:        c.Request.Method,
 		Subpath:       subpath,
 		QueryString:   c.Request.URL.RawQuery,
-		Headers:       StripHopByHopHeaders(c.Request.Header),
+		Headers:       headers,
 		RawBody:       rawBody,
 		BodySizeBytes: len(rawBody),
 		ContentType:   c.GetHeader("Content-Type"),
 		SourceIP:      c.ClientIP(),
+		HMACVerified:  hmacVerified,
 		DeliveryState: "captured",
 		ExpiresAt:     expiresAt,
 	}
@@ -279,12 +312,27 @@ func (h *Handler) handleForwardError(c *gin.Context, ctx context.Context, ep *db
 
 	switch {
 	case errors.Is(fwdErr, tunnel.ErrTunnelOffline):
-		// Chunk 3 offline behavior (Chunk 4 upgrades this branch to Redis offline buffering).
-		h.publishSummary(ctx, ep.ID, ev)
 		code := int(ep.OfflineStatusCode)
 		if code != http.StatusAccepted && code != http.StatusServiceUnavailable {
 			code = http.StatusAccepted
 		}
+		if h.buffer != nil {
+			bufCtx, bufCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			pushErr := h.buffer.Push(bufCtx, ep.ID, ev.ID)
+			bufCancel()
+			if pushErr == nil {
+				ev.DeliveryState = "buffered"
+				h.updateDeliveryState(ctx, ev.ID, "buffered")
+				h.publishSummary(ctx, ep.ID, ev)
+				c.Header("X-HookTap-Status", "buffered")
+				c.JSON(code, gin.H{
+					"status":   "buffered",
+					"event_id": ev.ID,
+				})
+				return
+			}
+		}
+		h.publishSummary(ctx, ep.ID, ev)
 		c.Header("X-HookTap-Status", "offline")
 		c.JSON(code, gin.H{
 			"status":   "offline",

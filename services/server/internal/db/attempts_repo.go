@@ -62,3 +62,45 @@ func (r *Repository) UpdateEventDeliveryState(ctx context.Context, eventID, stat
 	}
 	return nil
 }
+
+// ListDeliveryAttemptsByEvent returns all delivery attempts for eventID ordered newest-first.
+func (r *Repository) ListDeliveryAttemptsByEvent(ctx context.Context, eventID string) ([]*DeliveryAttempt, error) {
+	const q = `
+		SELECT id, event_id, endpoint_id, trigger_type, status,
+		       response_status_code, response_headers, response_body,
+		       duration_ms, error_message, attempted_at
+		FROM delivery_attempts
+		WHERE event_id = $1
+		ORDER BY attempted_at DESC, id DESC
+	`
+	rows, err := r.pool.Query(ctx, q, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("db: list delivery attempts: %w", err)
+	}
+	defer rows.Close()
+
+	attempts := make([]*DeliveryAttempt, 0)
+	for rows.Next() {
+		var (
+			a           DeliveryAttempt
+			headersJSON []byte
+		)
+		if err := rows.Scan(
+			&a.ID, &a.EventID, &a.EndpointID, &a.TriggerType, &a.Status,
+			&a.ResponseStatusCode, &headersJSON, &a.ResponseBody,
+			&a.DurationMS, &a.ErrorMessage, &a.AttemptedAt,
+		); err != nil {
+			return nil, fmt.Errorf("db: scan delivery attempt: %w", err)
+		}
+		if len(headersJSON) > 0 {
+			if err := json.Unmarshal(headersJSON, &a.ResponseHeaders); err != nil {
+				return nil, fmt.Errorf("db: unmarshal attempt response headers: %w", err)
+			}
+		}
+		attempts = append(attempts, &a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate delivery attempts: %w", err)
+	}
+	return attempts, nil
+}

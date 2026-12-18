@@ -5,9 +5,9 @@ Read this file first in every session, then open **only** the files relevant to 
 ## Agent Reference (`docs/agent/`)
 - `docs/agent/progress.md` — Chunk 0–6 status, verified command outputs, known TODOs/drift.
 - `docs/agent/architecture.md` — Monorepo layout, services, Docker/host ports, active endpoints, Next.js & CLI structure.
-- `docs/agent/data-and-redis.md` — PostgreSQL schema/migrations, `db.Repository` methods, Redis rate-limit, SSE Pub/Sub & `tunnel:online:*` keys.
-- `docs/agent/tunnel-protocol.md` — Multiplexed WS wire frames, single-writer serialization, correlation map, caps, heartbeats, CLI forwarder & graceful shutdown.
-- `docs/agent/security-and-hmac.md` — AES-256-GCM/SHA-256 crypto, GitHub OAuth, CLI Device Code flow, endpoint ownership, raw-byte capture & header masking.
+- `docs/agent/data-and-redis.md` — PostgreSQL schema/migrations, `db.Repository` methods, Redis rate-limit, SSE Pub/Sub, `tunnel:online:*` & `buffer:*` keys.
+- `docs/agent/tunnel-protocol.md` — Multiplexed WS wire frames, single-writer serialization, caps, heartbeats, offline buffer/drainer, replay flow & CLI runtime.
+- `docs/agent/security-and-hmac.md` — AES-256-GCM/SHA-256 crypto, GitHub OAuth, Device Code flow, endpoint ownership, raw-byte HMAC verify/re-sign & header masking.
 - `docs/agent/gotchas.md` — Host port conflicts, `NEXT_PUBLIC_API_URL` build-arg invariant, binary search safety, SSE subscribe guard, `coder/websocket` invariants, `go.work`.
 
 ## Chunk Debrief Notes (`docs/notes/`)
@@ -15,3 +15,4 @@ Read this file first in every session, then open **only** the files relevant to 
 - `docs/notes/chunk-1-ingress-and-sse.md` — Human debrief for Chunk 1 (L7 ingress, raw-byte capture, Redis rate limiting, SSE streaming, Quick Capture Sandbox).
 - `docs/notes/chunk-2-auth-and-endpoints.md` — Human debrief for Chunk 2 (GitHub OAuth, CLI Device-Code flow, Endpoint CRUD, ownership isolation, `/device` & `/dashboard`).
 - `docs/notes/chunk-3-tunnel-and-cli.md` — Human debrief for Chunk 3 (Multiplexed WS Tunnel Hub, Redis presence, `delivery_attempts`, and `hooktap` CLI).
+- `docs/notes/chunk-4-buffering-hmac-and-replay.md` — Human debrief for Chunk 4 (Redis offline buffering, reconnect auto-drain, HMAC verify/re-sign, Replay API & CLI).

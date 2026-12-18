@@ -1,4 +1,4 @@
-# Security, Crypto & Auth (Chunks 0–2)
+# Security, Crypto, Auth & HMAC (Chunks 0–4)
 
 ## AES-256-GCM & Token Hashing (`services/server/internal/crypto/aes.go`)
 - `NewCipher(key)` / `NewCipherFromHex(hexKey)` — 32-byte key required; `Encrypt` prepends random 12-byte GCM nonce (`nonce || ciphertext || tag`); `Decrypt` rejects truncated/tampered data or wrong key.
@@ -25,5 +25,14 @@
 - `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KB` sandbox / `2 MB` default), strips RFC 9110 hop-by-hop headers (plus `Connection`-nominated headers), and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id`.
 - CORS middleware echoes explicit `WEB_ORIGIN` + `Access-Control-Allow-Credentials: true` (never `*`).
 
+## HMAC Verification & Re-Signing (`services/server/internal/hmac/hmac.go`)
+- **Providers & formats (constant-time `hmac.Equal` on decoded 32-byte digests over exact `raw_body` bytes):**
+  - `github`: `X-Hub-Signature-256` = `sha256=<hex(HMAC-SHA256(secret, raw_body))>`
+  - `stripe`: `Stripe-Signature` = `t=<unix_ts>,v1=<hex(HMAC-SHA256(secret, ts + "." + raw_body))>` (trims whitespace around `k=v`, requires positive numeric `t=`, accepts multiple `v1=` values; re-sign uses fresh Unix timestamp via injectable clock)
+  - `razorpay`: `X-Razorpay-Signature` = `<hex(HMAC-SHA256(secret, raw_body))>`
+  - `generic`: `<endpoint.hmac_header_name>` = `sha256=<hex(HMAC-SHA256(secret, raw_body))>` (returns `ErrMissingHeaderName` if header name is blank)
+- **Secret handling:** `endpoint.EncryptedHMACSecret` is decrypted on demand at ingress verification or `resign_with_secret: true` replay, cleared immediately via `defer clear(secret)`, and never logged or serialized.
+- **Replay security & hygiene (`internal/handler/replays.go`):** `POST /api/v1/events/:id/replay` requires `RequireAuth` + strict owner check (`ep.UserID == user.ID`), rejects sandbox endpoints (`400`), rejects ambiguous `edited_body` + `edited_body_b64` (`400`), strips RFC 9110 hop-by-hop + `Content-Length` headers, and removes case-insensitive duplicate signature headers before re-signing.
+
 ## Pending Security Domains
-- HMAC verify/re-sign presets → Chunk 4; JSONPath redaction & scheduler webhook HMAC → Chunk 6.
+- JSONPath PII redaction & scheduler webhook HMAC (`/internal/jobs/*`) → Chunk 6.

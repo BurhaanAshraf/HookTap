@@ -54,6 +54,12 @@ type TunnelStatusChecker interface {
 	OnlineMap(ctx context.Context, endpointIDs []string) map[string]bool
 }
 
+// BufferLenChecker queries per-endpoint offline buffered event counts.
+type BufferLenChecker interface {
+	Len(ctx context.Context, endpointID string) (int64, error)
+	LenMap(ctx context.Context, endpointIDs []string) (map[string]int64, error)
+}
+
 // EndpointResponse is the public API DTO; it never exposes encrypted_hmac_secret or plaintext secret.
 type EndpointResponse struct {
 	ID                string     `json:"id"`
@@ -62,6 +68,7 @@ type EndpointResponse struct {
 	IngressURL        string     `json:"ingress_url"`
 	IsSandbox         bool       `json:"is_sandbox"`
 	TunnelOnline      bool       `json:"tunnel_online"`
+	BufferedCount     int64      `json:"buffered_count"`
 	OfflineStatusCode int16      `json:"offline_status_code"`
 	HMACProvider      string     `json:"hmac_provider"`
 	HMACHeaderName    *string    `json:"hmac_header_name,omitempty"`
@@ -79,6 +86,7 @@ type EndpointsHandler struct {
 	cipher         *crypto.Cipher
 	ingressBaseURL string
 	tunnelStatus   TunnelStatusChecker
+	bufferCounter  BufferLenChecker
 }
 
 // NewEndpointsHandler creates an EndpointsHandler.
@@ -96,7 +104,13 @@ func (h *EndpointsHandler) WithTunnelStatus(checker TunnelStatusChecker) *Endpoi
 	return h
 }
 
-func (h *EndpointsHandler) toDTO(ep *db.Endpoint, online bool) EndpointResponse {
+// WithBufferCounter attaches a BufferLenChecker to populate buffered_count fields.
+func (h *EndpointsHandler) WithBufferCounter(counter BufferLenChecker) *EndpointsHandler {
+	h.bufferCounter = counter
+	return h
+}
+
+func (h *EndpointsHandler) toDTO(ep *db.Endpoint, online bool, bufferedCount int64) EndpointResponse {
 	redact := ep.RedactJSONPaths
 	if redact == nil {
 		redact = []string{}
@@ -112,6 +126,7 @@ func (h *EndpointsHandler) toDTO(ep *db.Endpoint, online bool) EndpointResponse 
 		IngressURL:        fmt.Sprintf("%s/in/%s", h.ingressBaseURL, ep.Slug),
 		IsSandbox:         ep.IsSandbox,
 		TunnelOnline:      online,
+		BufferedCount:     bufferedCount,
 		OfflineStatusCode: ep.OfflineStatusCode,
 		HMACProvider:      ep.HMACProvider,
 		HMACHeaderName:    ep.HMACHeaderName,
@@ -139,17 +154,25 @@ func (h *EndpointsHandler) List(c *gin.Context) {
 	}
 
 	var onlineMap map[string]bool
-	if h.tunnelStatus != nil && len(eps) > 0 {
+	var bufMap map[string]int64
+	if len(eps) > 0 {
 		ids := make([]string, len(eps))
 		for i, ep := range eps {
 			ids[i] = ep.ID
 		}
-		onlineMap = h.tunnelStatus.OnlineMap(c.Request.Context(), ids)
+		if h.tunnelStatus != nil {
+			onlineMap = h.tunnelStatus.OnlineMap(c.Request.Context(), ids)
+		}
+		if h.bufferCounter != nil {
+			if m, bErr := h.bufferCounter.LenMap(c.Request.Context(), ids); bErr == nil {
+				bufMap = m
+			}
+		}
 	}
 
 	out := make([]EndpointResponse, 0, len(eps))
 	for _, ep := range eps {
-		out = append(out, h.toDTO(ep, onlineMap[ep.ID]))
+		out = append(out, h.toDTO(ep, onlineMap[ep.ID], bufMap[ep.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"endpoints": out})
 }
@@ -249,7 +272,7 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusCreated, h.toDTO(ep, false))
+	c.JSON(http.StatusCreated, h.toDTO(ep, false, 0))
 }
 
 // GetByID handles GET /api/v1/endpoints/:id.
@@ -278,7 +301,13 @@ func (h *EndpointsHandler) GetByID(c *gin.Context) {
 	if h.tunnelStatus != nil {
 		online = h.tunnelStatus.IsOnline(c.Request.Context(), ep.ID)
 	}
-	c.JSON(http.StatusOK, h.toDTO(ep, online))
+	var bufCount int64
+	if h.bufferCounter != nil {
+		if n, bErr := h.bufferCounter.Len(c.Request.Context(), ep.ID); bErr == nil {
+			bufCount = n
+		}
+	}
+	c.JSON(http.StatusOK, h.toDTO(ep, online, bufCount))
 }
 
 // Patch handles PATCH /api/v1/endpoints/:id.
@@ -394,7 +423,13 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 	if h.tunnelStatus != nil {
 		online = h.tunnelStatus.IsOnline(ctx, updated.ID)
 	}
-	c.JSON(http.StatusOK, h.toDTO(updated, online))
+	var bufCount int64
+	if h.bufferCounter != nil {
+		if n, bErr := h.bufferCounter.Len(ctx, updated.ID); bErr == nil {
+			bufCount = n
+		}
+	}
+	c.JSON(http.StatusOK, h.toDTO(updated, online, bufCount))
 }
 
 // Delete handles DELETE /api/v1/endpoints/:id.

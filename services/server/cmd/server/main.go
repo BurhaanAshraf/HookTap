@@ -72,10 +72,20 @@ func main() {
 	ghClient := auth.NewHTTPGitHubClient(cfg.GitHubClientID, cfg.GitHubClientSecret)
 
 	presenceStore := tunnel.NewRedisPresenceStore(rdb)
+	bufferTTL := time.Duration(cfg.EventRetentionDays) * 24 * time.Hour
+	bufferStore := tunnel.NewRedisBufferStore(rdb, cfg.BufferMaxEvents, bufferTTL)
+
+	var drainer *tunnel.Drainer
 	tunnelHub := tunnel.NewHub(repo, repo, presenceStore, tunnel.HubOptions{
 		ForwardTimeout: time.Duration(cfg.ForwardTimeoutMS) * time.Millisecond,
 		MaxBodyBytes:   cfg.MaxBodyBytes,
+		OnConnect: func(endpointID string) {
+			if drainer != nil {
+				drainer.Trigger(endpointID)
+			}
+		},
 	})
+	drainer = tunnel.NewDrainer(tunnelHub, bufferStore, repo, publisher, tunnel.DrainerOptions{})
 
 	authHandler := auth.NewHandler(repo, cipher, ghClient, auth.Options{
 		AppEnv:            cfg.AppEnv,
@@ -86,12 +96,16 @@ func main() {
 		DevLoginBypass:    cfg.DevLoginBypass,
 	})
 	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays).
-		WithTunnelForwarder(tunnelHub, repo)
+		WithTunnelForwarder(tunnelHub, repo).
+		WithOfflineBuffer(bufferStore).
+		WithCipher(cipher)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).
-		WithTunnelStatus(tunnelHub)
+		WithTunnelStatus(tunnelHub).
+		WithBufferCounter(bufferStore)
 	eventsHandler := handler.NewEventsHandler(repo)
+	replaysHandler := handler.NewReplaysHandler(repo, tunnelHub, cipher, cfg.MaxBodyBytes)
 	sseHandler := sse.NewStreamHandler(repo, rdb)
 
 	router := gin.New()
@@ -137,10 +151,12 @@ func main() {
 			endpointsGroup.DELETE("/:id", endpointsHandler.Delete)
 		}
 
-		// Events & SSE (public for sandbox endpoints; owner-only for user endpoints)
+		// Events, Attempts & SSE (public for sandbox endpoints; owner-only for user endpoints)
 		v1.GET("/endpoints/:id/stream", authHandler.OptionalAuth(), sseHandler.Stream)
 		v1.GET("/endpoints/:id/events", authHandler.OptionalAuth(), eventsHandler.ListByEndpoint)
 		v1.GET("/events/:id", authHandler.OptionalAuth(), eventsHandler.GetByID)
+		v1.GET("/events/:id/attempts", authHandler.OptionalAuth(), replaysHandler.ListAttempts)
+		v1.POST("/events/:id/replay", authHandler.RequireAuth(), replaysHandler.Replay)
 	}
 
 	srv := &http.Server{
@@ -161,6 +177,9 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := drainer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("tunnel drainer shutdown error: %v", err)
+	}
 	if err := tunnelHub.Shutdown(shutdownCtx); err != nil {
 		log.Printf("tunnel hub shutdown error: %v", err)
 	}

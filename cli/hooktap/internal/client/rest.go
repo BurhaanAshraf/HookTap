@@ -18,6 +18,7 @@ var (
 	ErrTokenExpired   = errors.New("expired_token")
 	ErrAccessDenied   = errors.New("access_denied")
 	ErrDeviceConsumed = errors.New("device code already consumed")
+	ErrTunnelOffline  = errors.New("TUNNEL_OFFLINE")
 )
 
 // RESTClient communicates with the HookTap server REST API.
@@ -66,9 +67,34 @@ type Endpoint struct {
 	Name              string `json:"name"`
 	IngressURL        string `json:"ingress_url"`
 	TunnelOnline      bool   `json:"tunnel_online"`
+	BufferedCount     int64  `json:"buffered_count"`
 	OfflineStatusCode int16  `json:"offline_status_code"`
 	HMACProvider      string `json:"hmac_provider"`
 	HasHMACSecret     bool   `json:"has_hmac_secret"`
+}
+
+// ReplayRequest specifies optional edits/re-signing for POST /api/v1/events/:id/replay.
+type ReplayRequest struct {
+	EditedBody       *string             `json:"edited_body,omitempty"`
+	EditedHeaders    map[string][]string `json:"edited_headers,omitempty"`
+	ResignWithSecret bool                `json:"resign_with_secret,omitempty"`
+}
+
+// DeliveryAttempt represents a recorded delivery attempt returned by the server.
+type DeliveryAttempt struct {
+	ID                 string              `json:"id"`
+	EventID            string              `json:"event_id"`
+	EndpointID         string              `json:"endpoint_id"`
+	TriggerType        string              `json:"trigger_type"`
+	Status             string              `json:"status"`
+	ResponseStatusCode *int                `json:"response_status_code,omitempty"`
+	ResponseHeaders    map[string][]string `json:"response_headers,omitempty"`
+	ResponseBody       string              `json:"response_body"`
+	ResponseBodyB64    string              `json:"response_body_b64"`
+	IsBinary           bool                `json:"is_binary"`
+	DurationMS         int                 `json:"duration_ms"`
+	ErrorMessage       *string             `json:"error_message,omitempty"`
+	AttemptedAt        time.Time           `json:"attempted_at"`
 }
 
 // DeviceStart initiates the CLI Device Code OAuth login flow.
@@ -162,6 +188,71 @@ func (c *RESTClient) ListEndpoints(ctx context.Context) ([]Endpoint, error) {
 		return nil, err
 	}
 	return resp.Endpoints, nil
+}
+
+// ReplayEvent invokes POST /api/v1/events/:id/replay to replay a captured event through the active tunnel.
+func (c *RESTClient) ReplayEvent(ctx context.Context, eventID string, opts *ReplayRequest) (*DeliveryAttempt, error) {
+	var bodyReader io.Reader
+	if opts != nil {
+		raw, err := json.Marshal(opts)
+		if err != nil {
+			return nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/events/"+eventID+"/replay", bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	if opts != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	// Use a client timeout exceeding server FORWARD_TIMEOUT_MS (25s) so 504 propagates cleanly.
+	replayHTTP := &http.Client{Timeout: 35 * time.Second}
+	resp, err := replayHTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("replay request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read replay response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrUnauthorized
+	}
+
+	var parsed struct {
+		Attempt *DeliveryAttempt `json:"attempt"`
+		Error   string           `json:"error"`
+		Message string           `json:"message"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+
+	if resp.StatusCode == http.StatusConflict && parsed.Error == "TUNNEL_OFFLINE" {
+		return nil, ErrTunnelOffline
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := parsed.Error
+		if parsed.Message != "" {
+			msg = parsed.Message
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return parsed.Attempt, fmt.Errorf("replay failed (HTTP %d): %s", resp.StatusCode, msg)
+	}
+	if parsed.Attempt == nil {
+		return nil, errors.New("replay succeeded without attempt details")
+	}
+	return parsed.Attempt, nil
 }
 
 func (c *RESTClient) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {

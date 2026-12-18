@@ -14,7 +14,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
+	htmac "github.com/hooktap/hooktap/services/server/internal/hmac"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
 
@@ -458,4 +460,103 @@ func TestIngressUserEndpointTunnelForwarding(t *testing.T) {
 			t.Fatalf("expected 503 with X-HookTap-Status=offline, got %d headers=%v", rec503.Code, rec503.Header())
 		}
 	})
+}
+
+type stubBuffer struct {
+	mu     sync.Mutex
+	pushed map[string][]string
+}
+
+func newStubBuffer() *stubBuffer {
+	return &stubBuffer{pushed: make(map[string][]string)}
+}
+
+func (b *stubBuffer) Push(_ context.Context, endpointID, eventID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pushed[endpointID] = append(b.pushed[endpointID], eventID)
+	return nil
+}
+
+func (b *stubBuffer) Pop(_ context.Context, _ string) (string, bool, error)  { return "", false, nil }
+func (b *stubBuffer) RequeueFront(_ context.Context, _, _ string) error      { return nil }
+func (b *stubBuffer) Len(_ context.Context, epID string) (int64, error)      { return int64(len(b.pushed[epID])), nil }
+func (b *stubBuffer) LenMap(_ context.Context, _ []string) (map[string]int64, error) { return nil, nil }
+
+func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
+	cipher, err := crypto.NewCipherFromHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("init cipher: %v", err)
+	}
+	secret := []byte("whsec_ingress_secret")
+	encSecret, err := cipher.Encrypt(secret)
+	if err != nil {
+		t.Fatalf("encrypt secret: %v", err)
+	}
+
+	userID := "usr-hmac"
+	epStripe := &db.Endpoint{
+		ID:                  "ep-stripe",
+		UserID:              &userID,
+		Slug:                "stripe-hmac",
+		Name:                "Stripe HMAC",
+		IsSandbox:           false,
+		OfflineStatusCode:   202,
+		HMACProvider:        "stripe",
+		EncryptedHMACSecret: encSecret,
+	}
+
+	store := newMemoryStore(epStripe)
+	buf := newStubBuffer()
+	offlineFwd := &stubForwarder{
+		fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			return nil, tunnel.ErrTunnelOffline
+		},
+	}
+
+	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
+		WithTunnelForwarder(offlineFwd, store).
+		WithOfflineBuffer(buf).
+		WithCipher(cipher)
+	router := setupRouter(h, "")
+
+	rawBody := []byte("{  \"id\" : \"evt_123\" , \"amount\": 500 }\n")
+	signedHdrs, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1700000500, 0).UTC())
+	if err != nil || signedHdrs == nil {
+		t.Fatalf("sign stripe: %v", err)
+	}
+
+	// 1. Valid Stripe signature while offline -> hmac_verified=true, delivery_state=buffered, 202 + X-HookTap-Status: buffered.
+	req := httptest.NewRequest(http.MethodPost, "/in/stripe-hmac/wh", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(hdrName, hdrVal)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted || rec.Header().Get("X-HookTap-Status") != "buffered" {
+		t.Fatalf("expected 202 + X-HookTap-Status=buffered, got %d headers=%v", rec.Code, rec.Header())
+	}
+	ev1 := store.events[0]
+	if ev1.HMACVerified == nil || !*ev1.HMACVerified {
+		t.Fatalf("expected hmac_verified=true, got %v", ev1.HMACVerified)
+	}
+	if ev1.DeliveryState != "buffered" {
+		t.Fatalf("expected delivery_state=buffered, got %q", ev1.DeliveryState)
+	}
+	if len(buf.pushed[epStripe.ID]) != 1 || buf.pushed[epStripe.ID][0] != ev1.ID {
+		t.Fatalf("expected event %s buffered, got %v", ev1.ID, buf.pushed[epStripe.ID])
+	}
+
+	// 2. Tampered 1-byte body -> hmac_verified=false.
+	tampered := append([]byte(nil), rawBody...)
+	tampered[len(tampered)-3] = '9'
+	req2 := httptest.NewRequest(http.MethodPost, "/in/stripe-hmac/wh", bytes.NewReader(tampered))
+	req2.Header.Set(hdrName, hdrVal)
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req2)
+
+	ev2 := store.events[1]
+	if ev2.HMACVerified == nil || *ev2.HMACVerified {
+		t.Fatalf("expected hmac_verified=false on tampered body, got %v", ev2.HMACVerified)
+	}
 }
