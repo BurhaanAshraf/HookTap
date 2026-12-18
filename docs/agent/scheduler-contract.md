@@ -1,0 +1,47 @@
+# Scheduler Contract & Job Execution (Chunk 6)
+
+## `JobDispatcher` Seam (`services/server/internal/dispatcher/`)
+- **Interface (`dispatcher.go`):**
+  - `Dispatch(ctx context.Context, req JobRequest) (*DispatchResult, error)`
+  - `Mode() string` (`"redis"` | `"scheduler"`)
+  - `QueueConsumer` (local mode): `PromoteDue(ctx, now, limit) (int, error)`, `PopReady(ctx, timeout) (*JobEnvelope, bool, error)`.
+- **Job Types:** `"replay"`, `"burst"`, `"retention"`.
+- **Environment Variables & Fallback (`NewFromConfig` + `config.Load`):**
+  - `DISPATCHER=redis` (default): Uses `RedisDispatcher` + in-process `jobs.Worker`.
+  - `DISPATCHER=scheduler`: Submits to `${SCHEDULER_API_URL}/v1/jobs` targeting `${SERVER_PUBLIC_URL}/internal/jobs/<type>` with `Authorization: Bearer ${SCHEDULER_API_KEY}`.
+  - **Missing config handling:** In `APP_ENV=production`, fails fast on startup if `SCHEDULER_API_URL`, `SCHEDULER_API_KEY`, or `SERVER_PUBLIC_URL` is missing (or if `SCHEDULER_WEBHOOK_SECRET` is empty / `"dev-webhook-secret"`). In `development`/`test`, logs a warning and falls back to `RedisDispatcher` + `jobs.Worker`.
+  - `/internal/jobs/*` routes are **always** mounted and HMAC-protected in both modes.
+
+## External Scheduler REST Submission (`dispatcher/scheduler.go`)
+- **Request:** `POST ${SCHEDULER_API_URL}/v1/jobs`
+  - Headers: `Authorization: Bearer ${SCHEDULER_API_KEY}`, `Content-Type: application/json`, `Idempotency-Key: <req.IdempotencyKey>`.
+  - Body: `{ job_id, type, idempotency_key, run_at, callback_url: "${SERVER_PUBLIC_URL}/internal/jobs/<type>", method: "POST", payload, max_retries: 3 }`.
+- **Timeouts:** `http.Client{Timeout: 10s}`, `Transport{DialContext: 5s, TLSHandshakeTimeout: 5s, ResponseHeaderTimeout: 8s, MaxIdleConnsPerHost: 16}`.
+- **Retries:** Up to `3` attempts (`1` initial + `2` retries, jittered `200ms`/`600ms` backoff ±20%) strictly on transport errors, `429`, or `5xx`. Never retries other `4xx` or canceled contexts.
+
+## Local Redis Queue & Worker (`dispatcher/redis.go`, `jobs/worker.go`)
+- Immediate jobs (`RunAt <= now`): `RPUSH queue:jobs:ready <envelopeJSON>`.
+- Delayed jobs (`RunAt > now`): `ZADD queue:jobs:delayed <runAt.UnixMilli()> <envelopeJSON>`.
+- `PromoteDue`: Atomic Lua script (`ZRANGEBYSCORE` `-inf..nowMs` `LIMIT 0 100` → `ZREM` + `RPUSH queue:jobs:ready`), polled every `1s`.
+- `jobs.Worker`: Global concurrency semaphore (`MaxConcurrentJobs = 8`), `BLPOP queue:jobs:ready 1s`, periodic retention ticker (`15m`). Shutdown order in `main.go`: `jobWorker.Shutdown` → `drainer.Shutdown` → `tunnelHub.Shutdown` → `srv.Shutdown`.
+
+## Internal Webhook Security (`/internal/jobs/*`, `jobs/security.go`)
+- Routes: `POST /internal/jobs/replay`, `POST /internal/jobs/burst`, `POST /internal/jobs/retention`.
+- **Middleware (`VerifyWebhookMiddleware`):**
+  - Body capped at `1 MiB` (`io.LimitReader`, returns `413` if exceeded); read once and stored in Gin context (`RawBodyFromContext`) — handlers unmarshal from verified raw bytes, never `r.Body`.
+  - `X-Scheduler-Timestamp`: positive base-10 Unix seconds; rejects `|now() - ts| > 5m` (past or future) with `401`.
+  - `X-Scheduler-Signature`: `sha256=<hex(HMAC-SHA256(SCHEDULER_WEBHOOK_SECRET, ts + "." + raw_body))>` verified via `hmac.Equal`. Fails closed (`401`) if secret is empty.
+
+## Idempotency, Concurrency Caps & Job Status (`jobs/idempotency.go`, `jobs/executor.go`, `handler/jobs.go`)
+- **Public APIs (`RequireAuth`, owner-scoped, non-sandbox, `rl:jobs:{endpoint_id}` `30/min`):**
+  - `POST /api/v1/events/:id/schedule-replay` (`{ delay_sec }` `1..86400`, allowed offline) → `202`. Initial `job:result:{job_id}` TTL = `max(1h, delay_sec + 1h)`; refreshed to `1h` on `running`/`completed`/`failed`.
+  - `POST /api/v1/endpoints/:id/bulk-replay` (`{ event_ids }` `1..50`, ownership verified under `:id`, preflight `409 TUNNEL_OFFLINE`) → `202`. Internal concurrency = `5`.
+  - `POST /api/v1/events/:id/burst` (`{ count }` `1..100`, `{ concurrency }` `1..20`, preflight `409 TUNNEL_OFFLINE`, pre-acquires `lock:burst:{endpoint_id}` or `409 BURST_ALREADY_RUNNING`, immediately released if `Dispatch` fails) → `202`.
+  - `GET /api/v1/jobs/:job_id` → owner-scoped status & aggregate summary (`404` for non-owners or expired records).
+- **Idempotency & Locks:**
+  - Replay events: `idem:replay:{job_id}:{event_id}` (`SET NX EX 86400`, `24h`). Duplicate callback skips event (`skipped_duplicate++`) and returns `200`.
+  - Burst jobs: `idem:burst:{job_id}` (`1h` Lua state machine). Duplicate callback while in-flight returns `200 { job_id, status: "running", duplicate: true }`; after completion returns `200 { job_id, status: "completed", duplicate: true, summary }`.
+  - Per-endpoint burst lock: `lock:burst:{endpoint_id}` (`120s` TTL). Lua acquire allows same `job_id` re-entry (pre-acquired at API layer); `defer` compare-and-delete release and final `job:result:{job_id}` persistence run under `context.WithoutCancel(ctx)` + `2s` timeout.
+- **Attempts & Delivery State:**
+  - Scheduled & bulk replays record `delivery_attempts.trigger_type = 'scheduled_replay'` (inserting `status = 'tunnel_offline'` if offline at execution time); bursts record `'burst_test'`.
+  - Neither mutates `events.delivery_state`. Mid-run `ErrTunnelOffline` halts remaining batch/burst dispatches via shared `disconnected atomic.Bool`.

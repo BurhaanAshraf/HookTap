@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 )
 
-const defaultDevEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const (
+	defaultDevEncryptionKey  = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	defaultDevWebhookSecret  = "dev-webhook-secret"
+)
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
@@ -79,11 +83,20 @@ func Load() (*Config, error) {
 		ForwardTimeoutMS:       getEnvInt("FORWARD_TIMEOUT_MS", 25000),
 		BufferMaxEvents:        getEnvInt("BUFFER_MAX_EVENTS", 500),
 		EventRetentionDays:     getEnvInt("EVENT_RETENTION_DAYS", 7),
-		Dispatcher:             getEnv("DISPATCHER", "redis"),
+		Dispatcher:             strings.ToLower(strings.TrimSpace(getEnv("DISPATCHER", "redis"))),
 		SchedulerAPIURL:        os.Getenv("SCHEDULER_API_URL"),
 		SchedulerAPIKey:        os.Getenv("SCHEDULER_API_KEY"),
-		SchedulerWebhookSecret: getEnv("SCHEDULER_WEBHOOK_SECRET", "dev-webhook-secret"),
+		SchedulerWebhookSecret: getEnv("SCHEDULER_WEBHOOK_SECRET", defaultDevWebhookSecret),
 		ServerPublicURL:        getEnv("SERVER_PUBLIC_URL", "http://server:8080"),
+	}
+
+	if cfg.Dispatcher != "redis" && cfg.Dispatcher != "scheduler" {
+		return nil, fmt.Errorf("invalid DISPATCHER %q: must be 'redis' or 'scheduler'", cfg.Dispatcher)
+	}
+	if appEnv == "production" {
+		if cfg.SchedulerWebhookSecret == "" || cfg.SchedulerWebhookSecret == defaultDevWebhookSecret {
+			return nil, fmt.Errorf("SCHEDULER_WEBHOOK_SECRET must be set to a non-default secret in production")
+		}
 	}
 
 	return cfg, nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -558,5 +559,92 @@ func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
 	ev2 := store.events[1]
 	if ev2.HMACVerified == nil || *ev2.HMACVerified {
 		t.Fatalf("expected hmac_verified=false on tampered body, got %v", ev2.HMACVerified)
+	}
+}
+
+func TestIngressRedactionAfterHMACPreservesLiveForward(t *testing.T) {
+	cipher, err := crypto.NewCipherFromHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("init cipher: %v", err)
+	}
+	secret := []byte("whsec_redact_live")
+	encSecret, err := cipher.Encrypt(secret)
+	if err != nil {
+		t.Fatalf("encrypt secret: %v", err)
+	}
+
+	userID := "usr-redact"
+	ep := &db.Endpoint{
+		ID:                  "ep-redact",
+		UserID:              &userID,
+		Slug:                "stripe-redact",
+		Name:                "Stripe Redact",
+		IsSandbox:           false,
+		OfflineStatusCode:   202,
+		HMACProvider:        "stripe",
+		EncryptedHMACSecret: encSecret,
+		RedactJSONPaths:     []string{"$.card.number", "$.password"},
+	}
+
+	store := newMemoryStore(ep)
+	var forwardedFrame tunnel.RequestFrame
+	fwd := &stubForwarder{
+		fn: func(_ context.Context, _ string, reqFrame tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			forwardedFrame = reqFrame
+			return &tunnel.ForwardResult{
+				StatusCode:    http.StatusOK,
+				Headers:       map[string][]string{"Content-Type": {"application/json"}},
+				Body:          []byte(`{"ok":true}`),
+				AttemptStatus: "success",
+			}, nil
+		},
+	}
+
+	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
+		WithTunnelForwarder(fwd, store).
+		WithCipher(cipher)
+	router := setupRouter(h, "")
+
+	rawBody := []byte(`{"card":{"number":"4242-4242-4242-4242","brand":"visa"},"password":"hunter2","url":"https://a.test/?x=1&y=2"}`)
+	_, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1730000100, 0).UTC())
+	if err != nil {
+		t.Fatalf("sign stripe: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/in/stripe-redact/wh", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(hdrName, hdrVal)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	ev := store.events[0]
+	if ev.HMACVerified == nil || !*ev.HMACVerified {
+		t.Fatalf("expected hmac_verified=true (verified before redaction), got %v", ev.HMACVerified)
+	}
+	if !ev.IsRedacted {
+		t.Fatalf("expected is_redacted=true")
+	}
+	storedStr := string(ev.RawBody)
+	if strings.Contains(storedStr, "4242-4242-4242-4242") || strings.Contains(storedStr, "hunter2") {
+		t.Fatalf("PII leaked into stored raw_body: %s", storedStr)
+	}
+	if !strings.Contains(storedStr, `"[REDACTED]"`) || !strings.Contains(storedStr, `"https://a.test/?x=1&y=2"`) {
+		t.Fatalf("unexpected stored redacted body: %s", storedStr)
+	}
+	if ev.BodySizeBytes != len(ev.RawBody) {
+		t.Fatalf("expected body_size_bytes=%d, got %d", len(ev.RawBody), ev.BodySizeBytes)
+	}
+
+	// Verify live tunnel received original unredacted rawBody so localhost HMAC verification succeeds.
+	forwardedRaw, err := base64.StdEncoding.DecodeString(forwardedFrame.BodyB64)
+	if err != nil {
+		t.Fatalf("decode forwarded body_b64: %v", err)
+	}
+	if !bytes.Equal(forwardedRaw, rawBody) {
+		t.Fatalf("expected live forward to receive original unredacted bytes, got %q", string(forwardedRaw))
 	}
 }

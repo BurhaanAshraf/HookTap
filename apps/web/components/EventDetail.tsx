@@ -288,7 +288,7 @@ function SettingsForm({
 
       <div>
         <label className="mb-1 block font-medium text-zinc-400">
-          JSONPath Redaction Rules (one per line; applied on ingress in Chunk 6)
+          JSONPath Redaction Rules (one per line; applied on ingress to JSON payloads)
         </label>
         <textarea
           rows={3}

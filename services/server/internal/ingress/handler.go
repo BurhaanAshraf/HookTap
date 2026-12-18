@@ -18,6 +18,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 	htmac "github.com/hooktap/hooktap/services/server/internal/hmac"
+	"github.com/hooktap/hooktap/services/server/internal/redaction"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
@@ -228,17 +229,25 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		}
 	}
 
+	contentType := c.GetHeader("Content-Type")
+	storedBody := rawBody
+	isRedacted := false
+	if !ep.IsSandbox && len(ep.RedactJSONPaths) > 0 {
+		storedBody, isRedacted = redaction.RedactJSON(contentType, rawBody, ep.RedactJSONPaths)
+	}
+
 	ev := &db.Event{
 		EndpointID:    ep.ID,
 		Method:        c.Request.Method,
 		Subpath:       subpath,
 		QueryString:   c.Request.URL.RawQuery,
 		Headers:       headers,
-		RawBody:       rawBody,
-		BodySizeBytes: len(rawBody),
-		ContentType:   c.GetHeader("Content-Type"),
+		RawBody:       storedBody,
+		BodySizeBytes: len(storedBody),
+		ContentType:   contentType,
 		SourceIP:      c.ClientIP(),
 		HMACVerified:  hmacVerified,
+		IsRedacted:    isRedacted,
 		DeliveryState: "captured",
 		ExpiresAt:     expiresAt,
 	}
@@ -260,6 +269,8 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	}
 
 	// Non-sandbox user endpoint: forward live through the active CLI tunnel.
+	// Forward original unredacted rawBody so localhost HMAC verification passes on live traffic,
+	// while DB persistence, UI inspection, and replays use the redacted storedBody.
 	// tunnel.Hub.Forward is the single owner of recording delivery_attempts for every outcome.
 	reqFrame := tunnel.RequestFrame{
 		Type:        tunnel.FrameTypeHTTPRequest,
@@ -269,7 +280,7 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		Subpath:     ev.Subpath,
 		QueryString: ev.QueryString,
 		Headers:     ev.Headers,
-		BodyB64:     base64.StdEncoding.EncodeToString(ev.RawBody),
+		BodyB64:     base64.StdEncoding.EncodeToString(rawBody),
 	}
 
 	res, fwdErr := h.forwarder.Forward(ctx, ep.ID, reqFrame)

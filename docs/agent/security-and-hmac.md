@@ -1,4 +1,4 @@
-# Security, Crypto, Auth & HMAC (Chunks 0–5)
+# Security, Crypto, Auth & HMAC (Chunks 0–6)
 
 ## AES-256-GCM & Token Hashing (`services/server/internal/crypto/aes.go`)
 - `NewCipher(key)` / `NewCipherFromHex(hexKey)` — 32-byte key required; `Encrypt` prepends random 12-byte GCM nonce (`nonce || ciphertext || tag`); `Decrypt` rejects truncated/tampered data or wrong key.
@@ -34,5 +34,15 @@
 - **Secret handling:** `endpoint.EncryptedHMACSecret` is decrypted on demand at ingress verification or `resign_with_secret: true` replay, cleared immediately via `defer clear(secret)`, and never logged or serialized.
 - **Replay security & hygiene (`internal/handler/replays.go`):** `POST /api/v1/events/:id/replay` requires `RequireAuth` + strict owner check (`ep.UserID == user.ID`), rejects sandbox endpoints (`400`), rejects ambiguous `edited_body` + `edited_body_b64` (`400`), strips RFC 9110 hop-by-hop + `Content-Length` headers, and removes case-insensitive duplicate signature headers before re-signing.
 
-## Pending Security Domains
-- JSONPath PII redaction & scheduler webhook HMAC (`/internal/jobs/*`) → Chunk 6.
+## JSONPath PII Redaction (`services/server/internal/redaction/redaction.go`)
+- Runs at ingress for non-sandbox JSON payloads **strictly after** `htmac.Verify` and **before** `InsertEvent`.
+- Replaces matched JSONPath fields (`$.a.b`, `$['a']`, `$.arr[0]`, `$.arr[*]`, `$..key`, depth capped at `64`) with `"[REDACTED]"` and sets `events.is_redacted = true` only when at least one path matched.
+- Re-encodes with `json.Decoder.UseNumber()` + `json.Encoder.SetEscapeHTML(false)` (stripping trailing `\n`) so large 64-bit integers and `&`/`<`/`>` in unredacted values are preserved verbatim.
+- Live tunnel delivery forwards original unredacted bytes so `localhost` HMAC verification succeeds; PostgreSQL storage, offline drain, UI inspection, and replays use the persisted redacted bytes (`is_redacted = true` triggers UI re-sign warning).
+- Endpoint `Create`/`Patch` validate `redact_json_paths` syntax and cap (`<= 50` rules).
+
+## Internal Job Webhook Verification (`services/server/internal/jobs/security.go`)
+- `POST /internal/jobs/{replay,burst,retention}` guarded by `VerifyWebhookMiddleware`: caps body at `1 MiB` (`413`), verifies `X-Scheduler-Timestamp` within `±5m` skew, and verifies `X-Scheduler-Signature` (`sha256=<hex(HMAC-SHA256(SCHEDULER_WEBHOOK_SECRET, ts + "." + raw_body))>`) via `hmac.Equal`.
+- Fails closed (`401`) if secret is empty; `config.Load()` rejects default `"dev-webhook-secret"` when `APP_ENV=production`.
+- Handlers unmarshal strictly from the verified raw bytes stored in Gin context (`RawBodyFromContext`), never re-reading `r.Body`.
+- `GET /api/v1/jobs/:job_id` enforces `record.UserID == authUser.ID` (`404` for non-owners).

@@ -1,0 +1,27 @@
+# Chunk 6 Debrief — Distributed Job Scheduler, Burst/Scheduled Replays, Redaction & Retention
+
+## What Changed
+- Added zero-dependency JSONPath PII redaction (`services/server/internal/redaction`) using `json.Decoder.UseNumber()`, `json.Encoder.SetEscapeHTML(false)`, and a recursion depth guard (`64` for `$..`), wired into `ingress.Handler` strictly after HMAC verification and validated on endpoint create/patch (`<= 50` rules).
+- Implemented the `JobDispatcher` seam (`services/server/internal/dispatcher`) supporting local `DISPATCHER=redis` (`queue:jobs:ready` list + `queue:jobs:delayed` ZSET with atomic Lua promotion) and external `DISPATCHER=scheduler` (`POST ${SCHEDULER_API_URL}/v1/jobs` with `Idempotency-Key`, explicit HTTP transport timeouts, jittered retries on transport/`429`/`5xx`, prod fail-fast, and dev/test Redis fallback).
+- Implemented `services/server/internal/jobs` with raw-byte HMAC-SHA256 + `<= 5m` skew middleware (`VerifyWebhookMiddleware`), Redis-backed idempotency (`idem:replay:*`, `idem:burst:*`), per-endpoint burst locking (`lock:burst:*`), shared `Executor` (scheduled/bulk replay, burst test with status & p95 latency metrics, and retention sweep), `/internal/jobs/{replay,burst,retention}` handlers, and bounded local `Worker` (`max 8` concurrent jobs, `1s` promoter, `15m` retention ticker, leak-free shutdown).
+- Added PostgreSQL retention and batch ownership queries (`services/server/internal/db/retention_repo.go`), public REST endpoints (`POST /api/v1/events/:id/schedule-replay`, `POST /api/v1/endpoints/:id/bulk-replay`, `POST /api/v1/events/:id/burst`, owner-scoped `GET /api/v1/jobs/:job_id`), and `docker-compose.yml` env pass-through for `SCHEDULER_API_URL`/`SCHEDULER_API_KEY`.
+- Wired `apps/web/components/BurstModal.tsx` and `apps/web/lib/api.ts` for live server-side Bulk Replay, Scheduled Replay (with presets), and Burst Testing (with status-code pills and min/avg/p95/max latency summary), plus clean `AbortController` polling teardown.
+
+## Key Design Decisions & Why
+- **Verify HMAC → Redact for DB → Live-forward original bytes:** Running HMAC verification first keeps `events.hmac_verified` accurate, persisting redacted bytes keeps PII out of PostgreSQL/UI/replays (with `is_redacted = true` triggering the UI re-sign warning), and forwarding original bytes on live ingress preserves `localhost` HMAC verification without breaking live development.
+- **Owner-scoped `GET /api/v1/jobs/:job_id` + adaptive TTL:** All Chunk 6 job endpoints return `202 Accepted` through `JobDispatcher` so `redis` and `scheduler` modes share one async architecture; setting initial `job:result:{job_id}` TTL to `max(1h, delay_sec + 1h)` prevents long-delayed jobs (up to 24h) from expiring before execution, while refreshing to `1h` on `running`/`completed`.
+- **Re-entrant pre-acquired burst lock with `WithoutCancel` cleanup:** Pre-acquiring `lock:burst:{endpoint_id}` at API submission rejects concurrent bursts immediately with `409 BURST_ALREADY_RUNNING` (rolling back if `Dispatch` fails), while `ExecuteBurst`'s Lua script recognizes its own `job_id` and guarantees compare-and-delete release and final summary persistence under `context.WithoutCancel(ctx)` + `2s` timeout.
+- **No mutation of `events.delivery_state`:** Scheduled/bulk replays (`scheduled_replay`) and burst runs (`burst_test`) append to `delivery_attempts` without overwriting `events.delivery_state`, matching Chunk 4's replay invariant so a burst returning `409 Conflict` for idempotency never corrupts an already-delivered event's state.
+
+## Failure Modes & Fixes
+- **Duplicate scheduler webhook retries during long bursts:** Solved with an atomic Lua state machine (`idem:burst:{job_id}` transitioning `acquired` → `processing` → `done`) so retries arriving mid-burst return `200 { status: "running", duplicate: true }` and retries after completion return `200 { status: "completed", duplicate: true, summary }` without double-firing copies.
+- **JSON redaction corrupting IDs or HTML entities:** Standard `json.Unmarshal`/`json.Marshal` converts large integers to `float64` and escapes `&`/`<`/`>` to `\u0026`/`\u003c`/`\u003e`; solved with `json.Decoder.UseNumber()` and `json.Encoder.SetEscapeHTML(false)` (trimming the trailing newline).
+- **Mid-burst or mid-bulk CLI disconnect:** Shared `disconnected atomic.Bool` halts remaining dispatches immediately on `ErrTunnelOffline`, records accurate `tunnel_offline`/`skipped_offline` counts, and releases the burst lock cleanly.
+- **Shutdown ordering with background jobs:** Wired `jobWorker.Shutdown` ahead of `drainer.Shutdown` → `tunnelHub.Shutdown` → `srv.Shutdown` so background job workers stop popping new jobs and drain cleanly before tunnels close.
+
+## Self-Check Questions
+1. Why must `PromoteDue` on `queue:jobs:delayed` execute `ZRANGEBYSCORE`, `ZREM`, and `RPUSH` inside a single Redis Lua script rather than separate client commands, and what fails under multi-replica deployment if you split them?
+2. Why does `VerifyWebhookMiddleware` read `r.Body` once, verify HMAC over `timestamp + "." + raw_body`, and pass the exact bytes via Gin context instead of letting downstream handlers re-bind JSON from `r.Body`?
+3. What race condition occurs if `POST /api/v1/events/:id/burst` did *not* pre-acquire `lock:burst:{endpoint_id}` with value `job_id`, and how do the re-entrant Lua acquire + compare-and-delete release prevent a stale burst from releasing a newer burst's lock?
+
+## My Notes

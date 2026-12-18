@@ -303,3 +303,150 @@ export async function replayEvent(
 export function getStreamURL(endpointId: string): string {
   return `${API_BASE_URL}/api/v1/endpoints/${endpointId}/stream`;
 }
+
+export type JobStatus = "queued" | "scheduled" | "running" | "completed" | "failed";
+
+export interface ScheduleReplayResponse {
+  job_id: string;
+  status: JobStatus;
+  mode: string;
+  event_id: string;
+  endpoint_id: string;
+  delay_sec: number;
+  scheduled_at: string;
+  external_job_id?: string;
+}
+
+export interface BulkReplayResponse {
+  job_id: string;
+  status: JobStatus;
+  mode: string;
+  endpoint_id: string;
+  count: number;
+  scheduled_at: string;
+  external_job_id?: string;
+}
+
+export interface BurstStartResponse {
+  job_id: string;
+  status: JobStatus;
+  mode: string;
+  event_id: string;
+  endpoint_id: string;
+  count: number;
+  concurrency: number;
+  scheduled_at: string;
+  external_job_id?: string;
+}
+
+export interface ReplayJobSummary {
+  job_id: string;
+  trigger_type: string;
+  requested: number;
+  dispatched: number;
+  succeeded: number;
+  http_error: number;
+  timeout: number;
+  tunnel_offline: number;
+  network_error: number;
+  skipped_duplicate: number;
+  skipped_not_found: number;
+  skipped_offline: number;
+  total_duration_ms: number;
+}
+
+export interface BurstJobSummary {
+  job_id: string;
+  event_id: string;
+  endpoint_id: string;
+  requested: number;
+  concurrency: number;
+  dispatched: number;
+  succeeded: number;
+  http_error: number;
+  timeout: number;
+  tunnel_offline: number;
+  network_error: number;
+  skipped_offline: number;
+  status_counts: Record<string, number>;
+  min_latency_ms: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  max_latency_ms: number;
+  total_duration_ms: number;
+}
+
+export interface JobStatusResponse<TSummary = ReplayJobSummary | BurstJobSummary> {
+  job_id: string;
+  type: string;
+  mode?: string;
+  endpoint_id?: string;
+  event_id?: string;
+  status: JobStatus;
+  scheduled_at: string;
+  started_at?: string;
+  completed_at?: string;
+  summary?: TSummary;
+  error?: string;
+}
+
+export async function scheduleReplay(
+  eventId: string,
+  delaySec: number,
+  signal?: AbortSignal
+): Promise<ScheduleReplayResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/schedule-replay`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ delay_sec: delaySec }),
+    signal,
+  });
+  if (!res.ok) throw await parseError(res, `Failed to schedule replay (HTTP ${res.status})`);
+  return res.json();
+}
+
+export async function bulkReplay(
+  endpointId: string,
+  eventIds: string[],
+  signal?: AbortSignal
+): Promise<BulkReplayResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${endpointId}/bulk-replay`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ event_ids: eventIds }),
+    signal,
+  });
+  if (!res.ok) throw await parseError(res, `Failed to start bulk replay (HTTP ${res.status})`);
+  return res.json();
+}
+
+export async function startBurstTest(
+  eventId: string,
+  count: number,
+  concurrency: number,
+  signal?: AbortSignal
+): Promise<BurstStartResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/burst`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ count, concurrency }),
+    signal,
+  });
+  if (!res.ok) throw await parseError(res, `Failed to start burst test (HTTP ${res.status})`);
+  return res.json();
+}
+
+export async function getJobStatus<TSummary = ReplayJobSummary | BurstJobSummary>(
+  jobId: string,
+  signal?: AbortSignal
+): Promise<JobStatusResponse<TSummary>> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/${jobId}`, {
+    credentials: "include",
+    signal,
+  });
+  if (!res.ok) throw await parseError(res, `Failed to fetch job status (HTTP ${res.status})`);
+  return res.json();
+}

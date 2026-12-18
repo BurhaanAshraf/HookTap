@@ -7,7 +7,20 @@
 - **Chunk 3** (Multiplexed WS Tunnel Hub & `hooktap` CLI): **DONE & VERIFIED**
 - **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): **DONE & VERIFIED**
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): **DONE & VERIFIED**
-- **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): PENDING
+- **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): **DONE & VERIFIED**
+
+## Chunk 6 Verified Commands & Results
+- `go test -race -count=1 ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across all server & CLI packages, including new `internal/redaction`, `internal/dispatcher`, `internal/jobs`, `internal/handler/jobs_test.go`, and `TestIngressRedactionAfterHMACPreservesLiveForward`).
+- `cd apps/web && npm run lint && npm run typecheck && npm run build` → `PASS` (0 ESLint errors, 0 TypeScript errors, clean Next.js `16.5.2` standalone build with wired `BurstModal` Bulk/Scheduled/Burst controls).
+- `docker compose up --build -d --wait && cd cli/hooktap && go build -o bin/hooktap .` → All 4 containers (`postgres`, `redis`, `server`, `web`) rebuilt and healthy; CLI built cleanly.
+- Live Docker (`:8081` server + `:3000` web + `:14000` local target + `hooktap connect`) E2E smoke checks:
+  - `GET /api/v1/healthz` → `200 {"postgres":"ok","redis":"ok","status":"ok"}`.
+  - **Redaction:** Signed Stripe JSON payload with `redact_json_paths: ["$.card.number","$.password"]` → `hmac_verified=true`, `is_redacted=true`, stored body redacted with `"[REDACTED]"` & unescaped `&`/`<`/`>`, live `:14000` received original unredacted bytes.
+  - **Scheduled Replay (`delay_sec: 3`):** Initial `job:result:{id}` TTL `3603s`, executed in `3.42s`, `1` `scheduled_replay` attempt recorded in Postgres.
+  - **Bulk Replay (3 events):** Completed in `12ms`, `succeeded=3`.
+  - **Burst Test (`count: 20, concurrency: 5`):** `status_counts={"200":15,"409":5}`, `p95=10ms`, `20` `burst_test` rows in Postgres, `lock:burst:{ep}` released (`EXISTS=0`), `events.delivery_state='delivered'` untouched.
+  - **Webhook HMAC & Retention:** Unsigned / stale (`-400s`) / tampered `POST /internal/jobs/retention` → `401`/`401`/`401`; signed retention deleted `1` expired event (`now() - 1h`) + `1` expired sandbox endpoint while preserving unexpired event.
+  - **Web Inspector:** `GET http://localhost:3000/endpoints/<id>` → HTTP `200`.
 
 ## Chunk 5 Verified Commands & Results
 - `go test -race -count=1 -v ./services/server/...` → `PASS` (zero data races, including new `TestEventsHMACFilterAndUnmaskToggle`: `?hmac_verified=true|false`, `400` on invalid value, default header masking vs. `?unmask=true` + `Cache-Control: no-store`, `401`/`404` ownership isolation).

@@ -17,8 +17,10 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/config"
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
+	"github.com/hooktap/hooktap/services/server/internal/dispatcher"
 	"github.com/hooktap/hooktap/services/server/internal/handler"
 	"github.com/hooktap/hooktap/services/server/internal/ingress"
+	"github.com/hooktap/hooktap/services/server/internal/jobs"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
@@ -108,6 +110,26 @@ func main() {
 	replaysHandler := handler.NewReplaysHandler(repo, tunnelHub, cipher, cfg.MaxBodyBytes)
 	sseHandler := sse.NewStreamHandler(repo, rdb)
 
+	jobDispatcher, queueConsumer, err := dispatcher.NewFromConfig(cfg, rdb)
+	if err != nil {
+		log.Fatalf("init job dispatcher: %v", err)
+	}
+	jobState := jobs.NewRedisStateStore(rdb)
+	jobExecutor := jobs.NewExecutor(repo, repo, tunnelHub, jobState)
+	internalJobsHandler := jobs.NewHandler(jobExecutor)
+	jobsAPIHandler := handler.NewJobsHandler(repo, tunnelHub, jobDispatcher, jobState, rateLimiter)
+
+	var jobWorker *jobs.Worker
+	if queueConsumer != nil {
+		jobWorker = jobs.NewWorker(queueConsumer, jobExecutor, jobs.WorkerOptions{
+			MaxConcurrentJobs: jobs.DefaultMaxConcurrentJobs,
+			PromoteInterval:   jobs.DefaultPromoteInterval,
+			PopTimeout:        jobs.DefaultPopTimeout,
+			RetentionInterval: jobs.DefaultRetentionInterval,
+		})
+		jobWorker.Start()
+	}
+
 	router := gin.New()
 	router.Use(gin.Logger(), gin.Recovery())
 	router.Use(corsMiddleware(cfg.WebOrigin))
@@ -157,6 +179,23 @@ func main() {
 		v1.GET("/events/:id", authHandler.OptionalAuth(), eventsHandler.GetByID)
 		v1.GET("/events/:id/attempts", authHandler.OptionalAuth(), replaysHandler.ListAttempts)
 		v1.POST("/events/:id/replay", authHandler.RequireAuth(), replaysHandler.Replay)
+
+		// Chunk 6: Scheduled Replay, Bulk Replay, Burst Testing & Job Status
+		v1.POST("/events/:id/schedule-replay", authHandler.RequireAuth(), jobsAPIHandler.ScheduleReplay)
+		v1.POST("/endpoints/:id/bulk-replay", authHandler.RequireAuth(), jobsAPIHandler.BulkReplay)
+		v1.POST("/events/:id/burst", authHandler.RequireAuth(), jobsAPIHandler.Burst)
+		v1.GET("/jobs/:job_id", authHandler.RequireAuth(), jobsAPIHandler.GetJob)
+	}
+
+	// Internal Job Webhooks (HMAC-SHA256 authenticated via SCHEDULER_WEBHOOK_SECRET)
+	internalJobs := router.Group(
+		"/internal/jobs",
+		jobs.VerifyWebhookMiddleware(cfg.SchedulerWebhookSecret, time.Now, jobs.DefaultMaxWebhookBodyBytes),
+	)
+	{
+		internalJobs.POST("/replay", internalJobsHandler.Replay)
+		internalJobs.POST("/burst", internalJobsHandler.Burst)
+		internalJobs.POST("/retention", internalJobsHandler.Retention)
 	}
 
 	srv := &http.Server{
@@ -177,6 +216,9 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := jobWorker.Shutdown(shutdownCtx); err != nil {
+		log.Printf("job worker shutdown error: %v", err)
+	}
 	if err := drainer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("tunnel drainer shutdown error: %v", err)
 	}

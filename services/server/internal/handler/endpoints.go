@@ -14,6 +14,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/auth"
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
+	"github.com/hooktap/hooktap/services/server/internal/redaction"
 )
 
 var (
@@ -247,6 +248,13 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		}
 	}
 
+	if len(req.RedactJSONPaths) > 0 {
+		if err := redaction.ValidatePaths(req.RedactJSONPaths); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	masked := req.MaskedHeaders
 	if masked == nil {
 		masked = defaultMaskedHeaders
@@ -391,6 +399,10 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 
 	redactPaths := ep.RedactJSONPaths
 	if req.RedactJSONPaths != nil {
+		if err := redaction.ValidatePaths(req.RedactJSONPaths); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		redactPaths = req.RedactJSONPaths
 	}
 
