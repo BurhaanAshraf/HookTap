@@ -82,6 +82,13 @@
   - `POST /api/v1/auth/dev-login` in `development` → `404`
   - `GET /device` & `GET /dashboard` → `200`
 
+## CI Workflow (`.github/workflows/ci.yml`)
+- **Triggers:** `push` to `main` and `pull_request`, with per-ref `concurrency` (`cancel-in-progress: true`).
+- **Jobs (parallel on `ubuntu-latest`):**
+  - `go-test`: `setup-go@v5` (`go-version-file: go.work`, cached on `services/server/go.sum` + `cli/hooktap/go.sum`) → `go vet`, `go test -race -count=1`, CLI build + `--version`.
+  - `web-check`: `setup-node@v4` (Node `22`, npm cache on `apps/web/package-lock.json`, `NEXT_PUBLIC_API_URL=http://localhost:8081`) → `npm ci`, `npm run lint`, `npm run typecheck`, `npm run build`.
+- **Local parity verified:** YAML parsed cleanly; `go vet`, `go test -race -count=1`, CLI build (`hooktap version 0.1.0-dev`), and `apps/web` `lint` + `typecheck` + `build` all exited `0`.
+
 ## Known Drift / TODOs
 - **Host port overrides (local `.env`):** `docker-compose.yml` defaults remain SPEC ports (`5432`/`6379`/`8080`/`3000`); local gitignored `.env` maps `5433`/`6380`/`8081`/`3000`.
 - **Go directive vs. Docker image:** `go.mod` / `go.work` declare `go 1.27.1` (host toolchain); `services/server/Dockerfile` builds on `golang:1.27.5-alpine`.
