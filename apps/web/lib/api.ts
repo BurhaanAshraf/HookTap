@@ -175,7 +175,7 @@ export async function listEndpoints(): Promise<Endpoint[]> {
 }
 
 export async function getEndpoint(id: string, signal?: AbortSignal): Promise<Endpoint> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${id}`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(id)}`, {
     credentials: "include",
     signal,
   });
@@ -198,7 +198,7 @@ export async function updateEndpoint(
   id: string,
   payload: UpdateEndpointPayload
 ): Promise<Endpoint> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${id}`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(id)}`, {
     method: "PATCH",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -209,7 +209,7 @@ export async function updateEndpoint(
 }
 
 export async function deleteEndpoint(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${id}`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(id)}`, {
     method: "DELETE",
     credentials: "include",
   });
@@ -248,10 +248,13 @@ export async function listEndpointEvents(
   if (params?.offset) qs.set("offset", String(params.offset));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
 
-  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${endpointId}/events${suffix}`, {
-    credentials: "include",
-    signal: params?.signal,
-  });
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(endpointId)}/events${suffix}`,
+    {
+      credentials: "include",
+      signal: params?.signal,
+    }
+  );
   if (!res.ok) throw await parseError(res, `Failed to fetch events (HTTP ${res.status})`);
   return res.json();
 }
@@ -261,7 +264,7 @@ export async function getEventDetail(
   options?: { unmask?: boolean; signal?: AbortSignal }
 ): Promise<EventDetail> {
   const suffix = options?.unmask ? "?unmask=true" : "";
-  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}${suffix}`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${encodeURIComponent(eventId)}${suffix}`, {
     credentials: "include",
     signal: options?.signal,
   });
@@ -273,7 +276,7 @@ export async function listEventAttempts(
   eventId: string,
   signal?: AbortSignal
 ): Promise<DeliveryAttempt[]> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/attempts`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${encodeURIComponent(eventId)}/attempts`, {
     credentials: "include",
     signal,
   });
@@ -288,7 +291,7 @@ export async function replayEvent(
   signal?: AbortSignal
 ): Promise<DeliveryAttempt> {
   const hasPayload = payload !== undefined;
-  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/replay`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${encodeURIComponent(eventId)}/replay`, {
     method: "POST",
     credentials: "include",
     headers: hasPayload ? { "Content-Type": "application/json" } : undefined,
@@ -301,7 +304,7 @@ export async function replayEvent(
 }
 
 export function getStreamURL(endpointId: string): string {
-  return `${API_BASE_URL}/api/v1/endpoints/${endpointId}/stream`;
+  return `${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(endpointId)}/stream`;
 }
 
 export type JobStatus = "queued" | "scheduled" | "running" | "completed" | "failed";
@@ -395,13 +398,16 @@ export async function scheduleReplay(
   delaySec: number,
   signal?: AbortSignal
 ): Promise<ScheduleReplayResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/schedule-replay`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ delay_sec: delaySec }),
-    signal,
-  });
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/events/${encodeURIComponent(eventId)}/schedule-replay`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delay_sec: delaySec }),
+      signal,
+    }
+  );
   if (!res.ok) throw await parseError(res, `Failed to schedule replay (HTTP ${res.status})`);
   return res.json();
 }
@@ -411,13 +417,16 @@ export async function bulkReplay(
   eventIds: string[],
   signal?: AbortSignal
 ): Promise<BulkReplayResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/endpoints/${endpointId}/bulk-replay`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ event_ids: eventIds }),
-    signal,
-  });
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/endpoints/${encodeURIComponent(endpointId)}/bulk-replay`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_ids: eventIds }),
+      signal,
+    }
+  );
   if (!res.ok) throw await parseError(res, `Failed to start bulk replay (HTTP ${res.status})`);
   return res.json();
 }
@@ -428,7 +437,7 @@ export async function startBurstTest(
   concurrency: number,
   signal?: AbortSignal
 ): Promise<BurstStartResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/events/${eventId}/burst`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/events/${encodeURIComponent(eventId)}/burst`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -443,7 +452,7 @@ export async function getJobStatus<TSummary = ReplayJobSummary | BurstJobSummary
   jobId: string,
   signal?: AbortSignal
 ): Promise<JobStatusResponse<TSummary>> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/${jobId}`, {
+  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
     credentials: "include",
     signal,
   });

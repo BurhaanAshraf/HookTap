@@ -309,8 +309,8 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	}
 	outHeaders.Set("X-HookTap-Event-Id", ev.ID)
 	statusCode := res.StatusCode
-	if statusCode < 100 || statusCode > 599 {
-		statusCode = http.StatusOK
+	if statusCode < 200 || statusCode > 599 {
+		statusCode = http.StatusBadGateway
 	}
 	c.Writer.WriteHeader(statusCode)
 	if len(res.Body) > 0 && c.Request.Method != http.MethodHead && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {

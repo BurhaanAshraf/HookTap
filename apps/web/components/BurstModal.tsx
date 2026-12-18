@@ -86,12 +86,17 @@ export default function BurstModal({
   const [burstError, setBurstError] = useState<string | null>(null);
   const [burstOffline, setBurstOffline] = useState(false);
 
-  const abortCtrlRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const tabAbortsRef = useRef<Map<ModalTab, AbortController>>(new Map());
 
-  // Abort any in-flight request or job polling immediately if the modal closes or unmounts.
+  // Abort all per-tab in-flight requests and polling immediately if the modal closes or unmounts.
   useEffect(() => {
+    mountedRef.current = true;
+    const aborts = tabAbortsRef.current;
     return () => {
-      abortCtrlRef.current?.abort();
+      mountedRef.current = false;
+      aborts.forEach((ctrl) => ctrl.abort());
+      aborts.clear();
     };
   }, []);
 
@@ -99,10 +104,10 @@ export default function BurstModal({
     selectedEvents.length > 0 ? selectedEvents : activeEvent ? [activeEvent] : [];
   const primaryEvent = activeEvent ?? targetEvents[0] ?? null;
 
-  function beginAbortableTask(): AbortController {
-    abortCtrlRef.current?.abort();
+  function beginTabTask(tabKey: ModalTab): AbortController {
+    tabAbortsRef.current.get(tabKey)?.abort();
     const ctrl = new AbortController();
-    abortCtrlRef.current = ctrl;
+    tabAbortsRef.current.set(tabKey, ctrl);
     return ctrl;
   }
 
@@ -148,7 +153,7 @@ export default function BurstModal({
     setBulkError(null);
     setBulkOffline(false);
 
-    const ctrl = beginAbortableTask();
+    const ctrl = beginTabTask("bulk");
     try {
       const res = await bulkReplay(
         endpoint.id,
@@ -181,20 +186,21 @@ export default function BurstModal({
         setBulkError(err instanceof Error ? err.message : "Bulk replay failed");
       }
     } finally {
-      if (!ctrl.signal.aborted) setBulkRunning(false);
+      if (mountedRef.current && tabAbortsRef.current.get("bulk") === ctrl) setBulkRunning(false);
     }
   }
 
   async function handleScheduleReplay() {
     if (!primaryEvent || schedRunning) return;
-    const clampedDelay = Math.max(1, Math.min(86400, Math.floor(delaySec)));
+    const rawDelay = Number.isFinite(delaySec) ? delaySec : 10;
+    const clampedDelay = Math.max(1, Math.min(86400, Math.floor(rawDelay)));
     setDelaySec(clampedDelay);
     setSchedRunning(true);
     setSchedJob(null);
     setSchedError(null);
     setSchedMode(null);
 
-    const ctrl = beginAbortableTask();
+    const ctrl = beginTabTask("scheduled");
     try {
       const res = await scheduleReplay(primaryEvent.id, clampedDelay, ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -220,14 +226,16 @@ export default function BurstModal({
       if (ctrl.signal.aborted) return;
       setSchedError(err instanceof Error ? err.message : "Failed to schedule replay");
     } finally {
-      if (!ctrl.signal.aborted) setSchedRunning(false);
+      if (mountedRef.current && tabAbortsRef.current.get("scheduled") === ctrl) setSchedRunning(false);
     }
   }
 
   async function handleRunBurst() {
     if (!primaryEvent || burstRunning) return;
-    const count = Math.max(1, Math.min(100, Math.floor(burstCount)));
-    const concurrency = Math.max(1, Math.min(20, Math.floor(burstConcurrency)));
+    const rawCount = Number.isFinite(burstCount) ? burstCount : 20;
+    const rawConc = Number.isFinite(burstConcurrency) ? burstConcurrency : 5;
+    const count = Math.max(1, Math.min(100, Math.floor(rawCount)));
+    const concurrency = Math.max(1, Math.min(20, Math.floor(rawConc)));
     setBurstCount(count);
     setBurstConcurrency(concurrency);
     setBurstRunning(true);
@@ -235,7 +243,7 @@ export default function BurstModal({
     setBurstError(null);
     setBurstOffline(false);
 
-    const ctrl = beginAbortableTask();
+    const ctrl = beginTabTask("burst");
     try {
       const res = await startBurstTest(primaryEvent.id, count, concurrency, ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -273,12 +281,13 @@ export default function BurstModal({
         setBurstError(err instanceof Error ? err.message : "Burst test failed");
       }
     } finally {
-      if (!ctrl.signal.aborted) setBurstRunning(false);
+      if (mountedRef.current && tabAbortsRef.current.get("burst") === ctrl) setBurstRunning(false);
     }
   }
 
   function handleClose() {
-    abortCtrlRef.current?.abort();
+    tabAbortsRef.current.forEach((ctrl) => ctrl.abort());
+    tabAbortsRef.current.clear();
     onClose();
   }
 

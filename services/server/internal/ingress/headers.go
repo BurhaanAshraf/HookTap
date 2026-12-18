@@ -21,10 +21,15 @@ var hopByHopHeaders = map[string]struct{}{
 // or any additional headers nominated in the Connection header.
 func StripHopByHopHeaders(src http.Header) map[string][]string {
 	dynamicHop := make(map[string]struct{})
-	for _, connVal := range src.Values("Connection") {
-		for _, field := range strings.Split(connVal, ",") {
-			if f := strings.ToLower(strings.TrimSpace(field)); f != "" {
-				dynamicHop[f] = struct{}{}
+	for k, vals := range src {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, connVal := range vals {
+			for _, field := range strings.Split(connVal, ",") {
+				if f := strings.ToLower(strings.TrimSpace(field)); f != "" {
+					dynamicHop[f] = struct{}{}
+				}
 			}
 		}
 	}

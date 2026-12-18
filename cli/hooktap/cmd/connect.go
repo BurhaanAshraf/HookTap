@@ -182,12 +182,12 @@ func runConnect(cmd *cobra.Command, args []string) error {
 			}
 			if resp.Error != "" {
 				fmt.Fprintf(out, "%s  %-6s  %-28s  ->  %s  (%dms)\n",
-					ts, req.Method, path, colorize(useColor, ansiRed, "ERR: "+resp.Error), resp.DurationMS)
+					ts, sanitizeTerminal(req.Method), sanitizeTerminal(path), colorize(useColor, ansiRed, "ERR: "+sanitizeTerminal(resp.Error)), resp.DurationMS)
 				return
 			}
 			statusLabel := fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 			fmt.Fprintf(out, "%s  %-6s  %-28s  ->  %s  (%dms)\n",
-				ts, req.Method, path, colorize(useColor, statusColor(resp.StatusCode), statusLabel), resp.DurationMS)
+				ts, sanitizeTerminal(req.Method), sanitizeTerminal(path), colorize(useColor, statusColor(resp.StatusCode), statusLabel), resp.DurationMS)
 		},
 	})
 
@@ -236,4 +236,22 @@ func colorize(enabled bool, code, s string) string {
 		return s
 	}
 	return code + s + ansiReset
+}
+
+// sanitizeTerminal replaces C0/DEL/C1 control characters (including ESC \x1b and CSI \x9b)
+// so untrusted webhook paths, methods, or errors cannot inject ANSI/OSC terminal escapes.
+func sanitizeTerminal(s string) string {
+	if s == "" {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

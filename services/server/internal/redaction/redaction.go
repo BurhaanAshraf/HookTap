@@ -16,8 +16,17 @@ const (
 	RedactedValue = "[REDACTED]"
 	// MaxRedactPaths caps the number of JSONPath rules allowed per endpoint.
 	MaxRedactPaths = 50
+	// MaxPathLength caps the byte length of a single JSONPath rule.
+	MaxPathLength = 256
+	// MaxPathSegments caps the number of segments in a single JSONPath rule.
+	MaxPathSegments = 32
+	// MaxRecursiveSegments caps the number of recursive-descent ("..") operators per rule
+	// to prevent exponential combinatorial backtracking bombs.
+	MaxRecursiveSegments = 3
 	// MaxRecursionDepth bounds traversal depth (especially for recursive descent "$..").
 	MaxRecursionDepth = 64
+	// MaxVisitSteps bounds total traversal steps per RedactJSON call.
+	MaxVisitSteps = 100_000
 )
 
 type segmentKind int
@@ -92,8 +101,12 @@ func RedactJSON(contentType string, rawBody []byte, paths []string) ([]byte, boo
 	}
 
 	modified := false
+	steps := MaxVisitSteps
 	for _, p := range compiled {
-		if applyPath(root, p.segments, 0) {
+		if steps <= 0 {
+			break
+		}
+		if applyPath(root, p.segments, 0, &steps) {
 			modified = true
 		}
 	}
@@ -128,6 +141,9 @@ func parsePath(raw string) (parsedPath, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return parsedPath{}, errors.New("path cannot be empty")
+	}
+	if len(s) > MaxPathLength {
+		return parsedPath{}, fmt.Errorf("path exceeds maximum length of %d bytes", MaxPathLength)
 	}
 	if s[0] != '$' {
 		return parsedPath{}, errors.New("path must start with '$'")
@@ -207,6 +223,18 @@ func parsePath(raw string) (parsedPath, error) {
 	if len(segs) == 0 {
 		return parsedPath{}, errors.New("path must specify at least one target segment after '$'")
 	}
+	if len(segs) > MaxPathSegments {
+		return parsedPath{}, fmt.Errorf("path cannot exceed %d segments", MaxPathSegments)
+	}
+	recursiveCount := 0
+	for _, seg := range segs {
+		if seg.kind == segRecursiveKey || seg.kind == segRecursiveWildcard {
+			recursiveCount++
+		}
+	}
+	if recursiveCount > MaxRecursiveSegments {
+		return parsedPath{}, fmt.Errorf("path cannot contain more than %d recursive descent ('..') operators", MaxRecursiveSegments)
+	}
 
 	return parsedPath{raw: s, segments: segs}, nil
 }
@@ -275,10 +303,11 @@ func parseBracket(s string, start int, recursive bool) (segment, int, error) {
 	return segment{kind: segIndex, index: idx}, i + closeIdx + 1, nil
 }
 
-func applyPath(node any, segs []segment, depth int) bool {
-	if len(segs) == 0 || depth > MaxRecursionDepth || node == nil {
+func applyPath(node any, segs []segment, depth int, steps *int) bool {
+	if len(segs) == 0 || depth > MaxRecursionDepth || node == nil || *steps <= 0 {
 		return false
 	}
+	*steps--
 
 	seg := segs[0]
 	rest := segs[1:]
@@ -298,7 +327,7 @@ func applyPath(node any, segs []segment, depth int) bool {
 			obj[seg.key] = RedactedValue
 			return true
 		}
-		return applyPath(val, rest, depth+1)
+		return applyPath(val, rest, depth+1, steps)
 
 	case segIndex:
 		arr, ok := node.([]any)
@@ -309,26 +338,34 @@ func applyPath(node any, segs []segment, depth int) bool {
 			arr[seg.index] = RedactedValue
 			return true
 		}
-		return applyPath(arr[seg.index], rest, depth+1)
+		return applyPath(arr[seg.index], rest, depth+1, steps)
 
 	case segWildcard:
 		changed := false
 		switch v := node.(type) {
 		case []any:
 			for idx := range v {
+				if *steps <= 0 {
+					break
+				}
 				if isLeaf {
+					*steps--
 					v[idx] = RedactedValue
 					changed = true
-				} else if applyPath(v[idx], rest, depth+1) {
+				} else if applyPath(v[idx], rest, depth+1, steps) {
 					changed = true
 				}
 			}
 		case map[string]any:
 			for k, val := range v {
+				if *steps <= 0 {
+					break
+				}
 				if isLeaf {
+					*steps--
 					v[k] = RedactedValue
 					changed = true
-				} else if applyPath(val, rest, depth+1) {
+				} else if applyPath(val, rest, depth+1, steps) {
 					changed = true
 				}
 			}
@@ -336,42 +373,49 @@ func applyPath(node any, segs []segment, depth int) bool {
 		return changed
 
 	case segRecursiveKey:
-		return applyRecursiveKey(node, seg.key, rest, depth)
+		return applyRecursiveKey(node, seg.key, rest, depth, steps)
 
 	case segRecursiveWildcard:
-		return applyRecursiveWildcard(node, rest, depth)
+		return applyRecursiveWildcard(node, rest, depth, steps)
 	}
 
 	return false
 }
 
-func applyRecursiveKey(node any, key string, rest []segment, depth int) bool {
-	if depth > MaxRecursionDepth || node == nil {
+func applyRecursiveKey(node any, key string, rest []segment, depth int, steps *int) bool {
+	if depth > MaxRecursionDepth || node == nil || *steps <= 0 {
 		return false
 	}
+	*steps--
 
 	changed := false
 	switch v := node.(type) {
 	case map[string]any:
 		for k, val := range v {
+			if *steps <= 0 {
+				break
+			}
 			if k == key {
 				if len(rest) == 0 {
 					v[k] = RedactedValue
 					changed = true
 					continue
 				}
-				if applyPath(val, rest, depth+1) {
+				if applyPath(val, rest, depth+1, steps) {
 					changed = true
 				}
 			}
 			// Always continue descending into nested values to redact deeper matches.
-			if applyRecursiveKey(val, key, rest, depth+1) {
+			if applyRecursiveKey(val, key, rest, depth+1, steps) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, elem := range v {
-			if applyRecursiveKey(elem, key, rest, depth+1) {
+			if *steps <= 0 {
+				break
+			}
+			if applyRecursiveKey(elem, key, rest, depth+1, steps) {
 				changed = true
 			}
 		}
@@ -379,37 +423,44 @@ func applyRecursiveKey(node any, key string, rest []segment, depth int) bool {
 	return changed
 }
 
-func applyRecursiveWildcard(node any, rest []segment, depth int) bool {
-	if depth > MaxRecursionDepth || node == nil {
+func applyRecursiveWildcard(node any, rest []segment, depth int, steps *int) bool {
+	if depth > MaxRecursionDepth || node == nil || *steps <= 0 {
 		return false
 	}
+	*steps--
 
 	changed := false
 	switch v := node.(type) {
 	case map[string]any:
 		for k, val := range v {
+			if *steps <= 0 {
+				break
+			}
 			if len(rest) == 0 {
 				v[k] = RedactedValue
 				changed = true
 			} else {
-				if applyPath(val, rest, depth+1) {
+				if applyPath(val, rest, depth+1, steps) {
 					changed = true
 				}
-				if applyRecursiveWildcard(val, rest, depth+1) {
+				if applyRecursiveWildcard(val, rest, depth+1, steps) {
 					changed = true
 				}
 			}
 		}
 	case []any:
 		for idx, elem := range v {
+			if *steps <= 0 {
+				break
+			}
 			if len(rest) == 0 {
 				v[idx] = RedactedValue
 				changed = true
 			} else {
-				if applyPath(elem, rest, depth+1) {
+				if applyPath(elem, rest, depth+1, steps) {
 					changed = true
 				}
-				if applyRecursiveWildcard(elem, rest, depth+1) {
+				if applyRecursiveWildcard(elem, rest, depth+1, steps) {
 					changed = true
 				}
 			}

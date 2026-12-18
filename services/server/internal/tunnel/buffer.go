@@ -132,3 +132,11 @@ func (s *RedisBufferStore) LenMap(ctx context.Context, endpointIDs []string) (ma
 	}
 	return out, nil
 }
+
+// Clear removes the offline buffer key for endpointID (e.g. when an endpoint is deleted).
+func (s *RedisBufferStore) Clear(ctx context.Context, endpointID string) error {
+	if err := s.rdb.Del(ctx, BufferKey(endpointID)).Err(); err != nil {
+		return fmt.Errorf("tunnel buffer clear: %w", err)
+	}
+	return nil
+}

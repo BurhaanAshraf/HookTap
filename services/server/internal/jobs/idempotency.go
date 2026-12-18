@@ -60,6 +60,7 @@ type StateStore interface {
 	CompleteReplayEvent(ctx context.Context, jobID, eventID string, ttl time.Duration) error
 	ClaimBurstJob(ctx context.Context, jobID string, ttl time.Duration) (ClaimState, error)
 	CompleteBurstJob(ctx context.Context, jobID string, ttl time.Duration) error
+	ReleaseBurstClaim(ctx context.Context, jobID string) error
 	AcquireBurstLock(ctx context.Context, endpointID, jobID string, ttl time.Duration) (bool, error)
 	ReleaseBurstLock(ctx context.Context, endpointID, jobID string) error
 	SaveJobRecord(ctx context.Context, rec *JobRecord, ttl time.Duration) error
@@ -174,6 +175,13 @@ func (s *RedisStateStore) CompleteBurstJob(ctx context.Context, jobID string, tt
 	return nil
 }
 
+func (s *RedisStateStore) ReleaseBurstClaim(ctx context.Context, jobID string) error {
+	if err := s.rdb.Del(ctx, burstIdemKey(jobID)).Err(); err != nil {
+		return fmt.Errorf("jobs: release burst idempotency claim: %w", err)
+	}
+	return nil
+}
+
 func (s *RedisStateStore) AcquireBurstLock(ctx context.Context, endpointID, jobID string, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		ttl = BurstLockTTL
@@ -283,6 +291,13 @@ func (m *MemoryStateStore) CompleteBurstJob(_ context.Context, jobID string, _ t
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.burstIdem[burstIdemKey(jobID)] = "done"
+	return nil
+}
+
+func (m *MemoryStateStore) ReleaseBurstClaim(_ context.Context, jobID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.burstIdem, burstIdemKey(jobID))
 	return nil
 }
 

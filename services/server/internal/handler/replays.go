@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -104,7 +105,11 @@ func (h *ReplaysHandler) Replay(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load event"})
 		return
 	}
 
@@ -119,10 +124,22 @@ func (h *ReplaysHandler) Replay(c *gin.Context) {
 
 	var req replayRequest
 	if c.Request.Body != nil {
-		limited := io.LimitReader(c.Request.Body, h.maxBodyBytes*2+65536)
+		maxEnvelope := h.maxBodyBytes*2 + 65536
+		limited := io.LimitReader(c.Request.Body, maxEnvelope+1)
 		rawReqBody, readErr := io.ReadAll(limited)
 		if readErr != nil {
+			if isMaxBytesError(readErr) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "replay request body too large"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+			return
+		}
+		if int64(len(rawReqBody)) > maxEnvelope {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error":     "replay request body too large",
+				"max_bytes": maxEnvelope,
+			})
 			return
 		}
 		if len(strings.TrimSpace(string(rawReqBody))) > 0 {
@@ -272,7 +289,11 @@ func (h *ReplaysHandler) ListAttempts(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load event"})
 		return
 	}
 
@@ -294,9 +315,9 @@ func (h *ReplaysHandler) ListAttempts(c *gin.Context) {
 }
 
 func toAttemptDTO(a *db.DeliveryAttempt) AttemptResponse {
-	isUTF8 := utf8.Valid(a.ResponseBody)
+	isText := utf8.Valid(a.ResponseBody) && bytes.IndexByte(a.ResponseBody, 0) < 0
 	bodyText := ""
-	if isUTF8 && len(a.ResponseBody) > 0 {
+	if isText && len(a.ResponseBody) > 0 {
 		bodyText = string(a.ResponseBody)
 	}
 	return AttemptResponse{
@@ -309,7 +330,7 @@ func toAttemptDTO(a *db.DeliveryAttempt) AttemptResponse {
 		ResponseHeaders:    a.ResponseHeaders,
 		ResponseBody:       bodyText,
 		ResponseBodyB64:    base64.StdEncoding.EncodeToString(a.ResponseBody),
-		IsBinary:           !isUTF8,
+		IsBinary:           !isText,
 		DurationMS:         a.DurationMS,
 		ErrorMessage:       a.ErrorMessage,
 		AttemptedAt:        a.AttemptedAt,

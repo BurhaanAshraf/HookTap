@@ -62,6 +62,10 @@ func (h *Handler) DeviceApprove(c *gin.Context) {
 		Name     string `json:"name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
@@ -121,7 +125,15 @@ func (h *Handler) DevicePoll(c *gin.Context) {
 	var req struct {
 		DeviceCode string `json:"device_code"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.DeviceCode) == "" {
+	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "device_code is required"})
+		return
+	}
+	if strings.TrimSpace(req.DeviceCode) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "device_code is required"})
 		return
 	}
@@ -151,6 +163,7 @@ func (h *Handler) DevicePoll(c *gin.Context) {
 		return
 	}
 
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
 		"token":         string(rawTokenBytes),
 		"github_handle": githubHandle,

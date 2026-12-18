@@ -22,6 +22,22 @@ func OnlineKey(endpointID string) string {
 	return "tunnel:online:" + endpointID
 }
 
+// setOnlineScript writes tunnel:online:{endpoint_id} = ARGV[1] (<instanceID>:<connID>) with PX TTL,
+// rejecting stale delayed writes from an older connID on the SAME instanceID (parsed with tonumber)
+// while always allowing overwrites when the stored instanceID differs (restart/failover safety).
+var setOnlineScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if cur then
+	local curInst, curSeq = string.match(cur, "^([^:]+):(%d+)$")
+	local newInst, newSeq = string.match(ARGV[1], "^([^:]+):(%d+)$")
+	if curInst and newInst and curInst == newInst and tonumber(newSeq) < tonumber(curSeq) then
+		return 0
+	end
+end
+redis.call("SET", KEYS[1], ARGV[1], "PX", tonumber(ARGV[2]))
+return 1
+`)
+
 // compareAndDeleteScript deletes KEYS[1] only if its current value matches ARGV[1] (ownerID).
 // This prevents an evicted/superseded connection's teardown from deleting a newer CLI's presence key.
 var compareAndDeleteScript = redis.NewScript(`
@@ -41,9 +57,14 @@ func NewRedisPresenceStore(rdb *redis.Client) *RedisPresenceStore {
 	return &RedisPresenceStore{rdb: rdb}
 }
 
-// SetOnline writes tunnel:online:{endpoint_id} = ownerID with ttl.
+// SetOnline writes tunnel:online:{endpoint_id} = ownerID with ttl using monotonic connID protection.
 func (s *RedisPresenceStore) SetOnline(ctx context.Context, endpointID, ownerID string, ttl time.Duration) error {
-	if err := s.rdb.Set(ctx, OnlineKey(endpointID), ownerID, ttl).Err(); err != nil {
+	ttlMS := ttl.Milliseconds()
+	if ttlMS < 1000 {
+		ttlMS = 1000
+	}
+	err := setOnlineScript.Run(ctx, s.rdb, []string{OnlineKey(endpointID)}, ownerID, ttlMS).Err()
+	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("tunnel presence set online: %w", err)
 	}
 	return nil

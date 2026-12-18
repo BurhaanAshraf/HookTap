@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,16 +30,30 @@ type EndpointLookup interface {
 
 // StreamHandler streams live webhook events over Server-Sent Events from Redis Pub/Sub.
 type StreamHandler struct {
-	endpoints EndpointLookup
-	redis     *redis.Client
+	endpoints    EndpointLookup
+	redis        *redis.Client
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 }
 
 // NewStreamHandler creates an SSE StreamHandler.
 func NewStreamHandler(endpoints EndpointLookup, rdb *redis.Client) *StreamHandler {
 	return &StreamHandler{
-		endpoints: endpoints,
-		redis:     rdb,
+		endpoints:  endpoints,
+		redis:      rdb,
+		shutdownCh: make(chan struct{}),
 	}
+}
+
+// Shutdown signals all active SSE streams to close promptly so http.Server.Shutdown
+// does not stall waiting on long-lived EventSource connections.
+func (h *StreamHandler) Shutdown() {
+	if h == nil {
+		return
+	}
+	h.shutdownOnce.Do(func() {
+		close(h.shutdownCh)
+	})
 }
 
 // PublishEvent serializes summary and publishes it to the endpoint's Redis Pub/Sub channel.
@@ -55,6 +70,13 @@ func PublishEvent(ctx context.Context, rdb *redis.Client, endpointID string, sum
 
 // Stream handles GET /api/v1/endpoints/:id/stream.
 func (h *StreamHandler) Stream(c *gin.Context) {
+	select {
+	case <-h.shutdownCh:
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "server shutting down"})
+		return
+	default:
+	}
+
 	endpointID := c.Param("id")
 	ep, err := h.endpoints.GetEndpointByID(c.Request.Context(), endpointID)
 	if err != nil {
@@ -62,7 +84,11 @@ func (h *StreamHandler) Stream(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load endpoint"})
 		return
 	}
 	if !ep.IsSandbox {
@@ -78,7 +104,8 @@ func (h *StreamHandler) Stream(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	pubsub := h.redis.Subscribe(ctx, ChannelForEndpoint(endpointID))
+	// Always subscribe to the canonical lowercase ep.ID returned by PostgreSQL.
+	pubsub := h.redis.Subscribe(ctx, ChannelForEndpoint(ep.ID))
 	defer pubsub.Close()
 
 	// Wait for subscription confirmation before streaming so immediate events are not missed.
@@ -109,6 +136,8 @@ func (h *StreamHandler) Stream(c *gin.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-h.shutdownCh:
 			return
 		case <-ticker.C:
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {

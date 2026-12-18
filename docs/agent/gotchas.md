@@ -10,22 +10,29 @@
 - `docker-compose.yml` passes `NEXT_PUBLIC_API_URL` under `web.build.args` and `apps/web/Dockerfile` declares `ARG NEXT_PUBLIC_API_URL` in the `builder` stage. Changing `NEXT_PUBLIC_API_URL` requires rebuilding `web`.
 
 ## Binary `raw_body` Search Safety in PostgreSQL
-- `events.raw_body` stores arbitrary binary bytes (not guaranteed valid UTF-8).
-- `db.ListEvents` uses `convert_from(raw_body, 'LATIN1') ILIKE $N` (guarded by `octet_length(raw_body) <= 65536`) instead of `convert_from(raw_body, 'UTF8')` so `q=` searches never crash on non-UTF-8 binary webhook payloads.
+- `events.raw_body` stores arbitrary binary bytes (including `\x00` NUL bytes and non-UTF-8).
+- PostgreSQL UTF-8 `TEXT` forbids `0x00` and has no `replace(bytea, bytea, bytea)` overload. `db.ListEvents` (`<= 65536` bytes) uses a fast path (`position(decode('00', 'hex') IN raw_body) = 0` → `convert_from(raw_body, 'LATIN1')`) and otherwise strips `'00'` byte pairs from `encode(raw_body, 'hex')` before decoding & converting, so `?q=` searches never crash with `SQLSTATE 22021`.
+- Handlers (`events.go`, `replays.go`) treat `\x00`-containing payloads as `is_binary: true` (`!utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0`).
 
-## SSE Subscription Race Guard
-- `sse.StreamHandler.Stream` calls `pubsub.Receive(ctx)` before writing `: connected\n\n` so Redis has confirmed the `SUBSCRIBE` before clients consider the stream live.
+## SSE Subscription & Shutdown Guards
+- `sse.StreamHandler.Stream` subscribes to canonical lowercase `ChannelForEndpoint(ep.ID)` (not raw URL param), calls `pubsub.Receive(ctx)` before writing `: connected\n\n`, and selects on `<-h.shutdownCh`.
+- `main.go` MUST call `sseHandler.Shutdown()` before `srv.Shutdown(shutdownCtx)` or active browser SSE streams block shutdown for the full 10s timeout.
 
 ## `coder/websocket` Invariants (Chunk 3)
 - **32 KiB default read limit:** `coder/websocket` defaults `SetReadLimit` to `32768` bytes. Both server (`Hub.ServeWS`) and CLI (`TunnelClient`) MUST call `conn.SetReadLimit(MaxWireFrameBytes(maxBodyBytes))` immediately after `Accept`/`Dial` or payloads `> ~24 KiB` fail with `StatusMessageTooBig (1009)`.
 - **Send Close code BEFORE canceling `Read` context:** Canceling a context passed to `coder/websocket` `Conn.Read` aborts the connection immediately, losing custom close codes (`4001`/`1001`/`1000`). Always call `conn.Close(code, reason)` BEFORE `tc.cancel()`.
-- **Dead-peer teardown (`CloseNow`):** On ping timeout or write error, never call `conn.Close(1001, ...)` (it blocks up to 5s waiting for a close-ack from a dead peer). Call `conn.CloseNow()` to evict zombies immediately.
-- **Shutdown ordering:** `http.Server.Shutdown` does not close hijacked WebSocket connections and background jobs depend on live tunnels; `main.go` MUST shut down in order: `jobWorker.Shutdown` → `drainer.Shutdown` → `tunnelHub.Shutdown` → `srv.Shutdown`.
+- **Dead-peer teardown (`CloseNow`):** On ping timeout or write error (both server `hub.go` AND CLI `tunnel.go`), never call `conn.Close(1001, ...)` (it blocks up to 5s waiting for close-ack). Call `conn.CloseNow()`.
+- **Instant supersede wakeup (`closedCh`):** `tunnelConn.failPending` closes `closedCh` so `Hub.Forward` callers waiting in `sendCh` or `errCh` wake immediately without waiting on half-open `conn.Close(4001)` handshake.
+- **Presence monotonicity:** `RedisPresenceStore.SetOnline` uses a Lua script parsing `connID` with `tonumber(...)` to reject delayed older `connID` overwrites on the same `instanceID` while allowing overwrites across different `instanceID`s (restart/failover).
+- **Shutdown ordering:** `http.Server.Shutdown` does not close hijacked WebSocket connections or active SSE streams; `main.go` MUST shut down in order: `jobWorker.Shutdown` → `drainer.Shutdown` → `tunnelHub.Shutdown` → `sseHandler.Shutdown()` → `srv.Shutdown`.
 
-## Chunk 6 Redaction & Job Lifecycle Invariants
-- **JSON redaction fidelity:** `internal/redaction` MUST decode with `UseNumber()` and re-encode with `json.Encoder.SetEscapeHTML(false)` (trimming trailing `\n`), and run strictly *after* `htmac.Verify` so `hmac_verified` reflects the authentic payload while `&`/`<`/`>` and 64-bit IDs remain uncorrupted.
-- **Burst lock & final status on cancel:** `POST /api/v1/events/:id/burst` pre-acquires `lock:burst:{endpoint_id}` with value `job_id` (released immediately if `Dispatch` fails); `ExecuteBurst` uses a re-entrant Lua lock check (`cur == job_id`) and runs both `defer` compare-and-delete lock release and final `job:result:{job_id}` writes under `context.WithoutCancel(ctx)` + `2s` timeout.
-- **Delayed job status TTL:** `POST /api/v1/events/:id/schedule-replay` sets initial `job:result:{job_id}` TTL to `max(1h, delay_sec + 1h)` so long delays (up to `86400s`) do not expire before execution; `Executor` refreshes TTL to `1h` on `running`/`completed`/`failed`.
+## Chunk 6 & Adversarial Hardening Invariants
+- **JSON redaction fidelity & DoS guard:** `internal/redaction` decodes with `UseNumber()`, re-encodes with `SetEscapeHTML(false)`, runs strictly *after* `htmac.Verify`, caps paths at `256B` / `32` segments / `3` recursive `..` operators, and enforces a `100,000`-step traversal budget (`MaxVisitSteps`).
+- **Timestamp skew overflow guard:** `jobs.VerifyWebhookSignature` MUST check Unix-second bounds before `time.Time` comparisons — never negate `now.Sub(t)` (which saturates to `math.MinInt64` for future timestamps `> ~292y`, where `-math.MinInt64 == math.MinInt64 < 0`).
+- **Rate-limiter & proxy trust:** `main.go` calls `router.SetTrustedProxies(cfg.TrustedProxies)` (`nil` default) so spoofed `X-Forwarded-For` cannot bypass IP rate limits; `RedisRateLimiter.Allow` uses an atomic Lua script that sets/repairs `EXPIRE` whenever `count == 1 || ttl < 0`.
+- **JSON body caps (`413`):** Control-plane `/api/v1/*` JSON routes use `MaxJSONBodyMiddleware(1 MiB)` (`http.MaxBytesReader`) and check `*http.MaxBytesError` to return `413` instead of `400`.
+- **Burst lock & final status on cancel:** `POST /api/v1/events/:id/burst` pre-acquires `lock:burst:{endpoint_id}` with `job_id` (released if `Dispatch` fails or on early `ExecuteBurst` lookup/validation errors); lock conflict (`ErrBurstAlreadyRunning`) releases `idem:burst:{job_id}` rather than marking `done`; `defer` compare-and-delete release & final `job:result:{job_id}` writes use `context.WithoutCancel(ctx)` + `2s`.
+- **Delayed job status TTL:** `POST /api/v1/events/:id/schedule-replay` sets initial `job:result:{job_id}` TTL to `max(1h, delay_sec + 1h)`; `Executor` refreshes TTL to `1h` on `running`/`completed`/`failed`.
 
 ## Go Workspace (`go.work`), Toolchain & Migration Idempotency
 - Keep `go.work` at repo root so `go test ./services/server/...` works from root.

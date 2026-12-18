@@ -353,25 +353,46 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		}
 	}
 
+	releasePreAcquiredLock := func(epID string) {
+		if e.state == nil || epID == "" {
+			return
+		}
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = e.state.ReleaseBurstLock(relCtx, epID, jobID)
+	}
+
 	ev, ep, err := e.events.GetEventByID(ctx, eventID)
 	if err != nil {
+		releasePreAcquiredLock(payload.EndpointID)
 		e.finishBurstFailure(ctx, jobID, payload.UserID, payload.EndpointID, eventID, err.Error())
 		return nil, err
 	}
 	if ep.IsSandbox {
+		releasePreAcquiredLock(payload.EndpointID)
+		releasePreAcquiredLock(ep.ID)
 		e.finishBurstFailure(ctx, jobID, payload.UserID, ep.ID, eventID, "burst testing is not supported for sandbox endpoints")
 		return nil, errors.New("jobs: burst testing is not supported for sandbox endpoints")
+	}
+	if payload.EndpointID != "" && ev.EndpointID != payload.EndpointID {
+		releasePreAcquiredLock(payload.EndpointID)
+		e.finishBurstFailure(ctx, jobID, payload.UserID, payload.EndpointID, eventID, "event does not belong to endpoint")
+		return nil, db.ErrNotFound
 	}
 
 	// Acquire (or re-enter pre-acquired) per-endpoint burst lock; always release with WithoutCancel + 2s.
 	if e.state != nil {
 		acquired, lockErr := e.state.AcquireBurstLock(ctx, ep.ID, jobID, BurstLockTTL)
 		if lockErr != nil {
-			e.finishBurstFailure(ctx, jobID, payload.UserID, ep.ID, eventID, "failed to acquire burst lock")
+			e.releaseBurstClaimSafe(ctx, jobID)
+			e.saveFinalJobSummary(ctx, jobID, payload.UserID, ep.ID, eventID, "burst", StatusFailed, nil, "failed to acquire burst lock")
 			return nil, lockErr
 		}
 		if !acquired {
-			e.finishBurstFailure(ctx, jobID, payload.UserID, ep.ID, eventID, ErrBurstAlreadyRunning.Error())
+			// Release idempotency claim so a later retry after the active burst completes can run
+			// rather than falsely returning duplicate status="completed".
+			e.releaseBurstClaimSafe(ctx, jobID)
+			e.saveFinalJobSummary(ctx, jobID, payload.UserID, ep.ID, eventID, "burst", StatusFailed, nil, ErrBurstAlreadyRunning.Error())
 			return &BurstExecutionResult{
 				JobID:        jobID,
 				Status:       StatusFailed,
@@ -588,6 +609,15 @@ func (e *Executor) finishBurstFailure(ctx context.Context, jobID, userID, endpoi
 		_ = e.state.CompleteBurstJob(doneCtx, jobID, BurstIdemTTL)
 		cancel()
 	}
+}
+
+func (e *Executor) releaseBurstClaimSafe(ctx context.Context, jobID string) {
+	if e.state == nil || jobID == "" {
+		return
+	}
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = e.state.ReleaseBurstClaim(relCtx, jobID)
 }
 
 func (e *Executor) completeReplayIdem(ctx context.Context, jobID, eventID string) {

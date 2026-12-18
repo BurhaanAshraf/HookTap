@@ -8,6 +8,18 @@
 - **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): **DONE & VERIFIED**
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): **DONE & VERIFIED**
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): **DONE & VERIFIED**
+- **Adversarial QA & Security Hardening Pass (v1):** **DONE & VERIFIED** (25/25 findings fixed: `C1–C2`, `H1–H8`, `M1–M9`, `L1–L6`)
+
+## Adversarial QA & Stress Verification Results
+- `go vet ./services/server/... ./cli/hooktap/... && go test -race -count=5 ./services/server/... ./cli/hooktap/...` → `PASS` (5 consecutive race runs across all server & CLI packages incl. supersede/drainer/burst chaos, 14-route IDOR matrix, binary/gzip/NUL fidelity, OAuth expiry, config prod guards, CLI terminal sanitization).
+- Native Go fuzzing (`15s` each, ~`4.0M` total execs, `0` panics/hangs/corpus failures):
+  - `FuzzValidatePathsAndRedactJSON` (`729,097` execs), `FuzzHMACVerifyAndSign` (`2,380,118` execs), `FuzzVerifyWebhookSignature` (`554,473` execs), `FuzzForwarderTargetAndHeaders` (`333,302` execs).
+- `apps/web`: `node --test lib/security.test.mts` (`3/3 PASS` on both Node `26.13.1` and `node:22-alpine` `v22.24.0`), `npm run lint` (`0` errors, `0` warnings), `npm run typecheck` (`0` errors), `npm run build` (`PASS`).
+- Live Docker Compose stress (`9/9 PASS` on `:8081` server, `:3000` web, Postgres 17, Redis 7.4, rebuilt CLI):
+  - Healthz/web `200`, `dev-login` `404`; `C1` `$..` bomb `400` + 60-deep redaction `13.4ms` + live IDOR `404`; `C2` extreme timestamps (`12000000000`, `MaxInt64`) `401`.
+  - `H1`/`M2`/`M6`/`H7`: NUL+invalid-UTF8+gzip binary SHA-256 parity, `is_binary=true`, Postgres `?q=probe` `200`, `OPTIONS` webhook `200`, uppercase-UUID SSE live delivery.
+  - `H3`/`H8`/caps: spoofed `X-Forwarded-For` blocked (`429` + `Retry-After`, Redis `TTL=60s`); exact `100 KiB`/`2 MiB`/`1 MiB` vs `+1` (`200`/`413`); `>1 MiB` `/device/poll` JSON (`413`).
+  - `H4`/`H6`/`L1`/`H7`: `505`→`500` buffer overflow + mid-drain `4001` supersede preserved presence & drained `500` events (`LLEN=0`); `100×@20` concurrent burst race (`202`+`409 BURST_ALREADY_RUNNING`, `100` rows, lock released); endpoint delete evicted CLI (`4003`); `SIGINT` with open SSE exited `0` in `0.76s`.
 
 ## Chunk 6 Verified Commands & Results
 - `go test -race -count=1 ./services/server/... ./cli/hooktap/...` → `PASS` (zero data races across all server & CLI packages, including new `internal/redaction`, `internal/dispatcher`, `internal/jobs`, `internal/handler/jobs_test.go`, and `TestIngressRedactionAfterHMACPreservesLiveForward`).

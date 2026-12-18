@@ -37,6 +37,10 @@ export default function ResignModal({
   const [error, setError] = useState<string | null>(null);
   const [offlineHint, setOfflineHint] = useState(false);
 
+  const hasMaskedPlaceholder = Object.values(event.headers).some((vals) =>
+    vals.some((v) => v === "[MASKED]")
+  );
+
   function handleFormatJSON() {
     if (event.is_binary) return;
     setBodyInput((prev) => prettyPrintIfJSON(prev));
@@ -53,8 +57,11 @@ export default function ResignModal({
       if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
         throw new Error("Headers must be a JSON object mapping header names to string arrays");
       }
-      parsedHeaders = {};
+      parsedHeaders = Object.create(null) as Record<string, string[]>;
       for (const [k, v] of Object.entries(obj)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") {
+          continue;
+        }
         if (Array.isArray(v)) {
           parsedHeaders[k] = v.map(String);
         } else if (typeof v === "string") {
@@ -125,6 +132,15 @@ export default function ResignModal({
               <strong className="font-semibold">Redacted payload warning:</strong> Fields in this
               event were replaced with <code className="text-amber-100">[REDACTED]</code> at ingress.
               Update redacted fields and enable HMAC re-signing with your test secret before replaying.
+            </div>
+          )}
+
+          {hasMaskedPlaceholder && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+              <strong className="font-semibold">Masked headers notice:</strong> One or more headers
+              still contain <code className="text-amber-100">[MASKED]</code>. Click{" "}
+              <strong>Reveal masked headers</strong> before opening this modal or edit those
+              header values below before replaying.
             </div>
           )}
 

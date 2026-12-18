@@ -2,7 +2,12 @@
 
 import { useMemo, useState } from "react";
 import type { DeliveryAttempt } from "@/lib/api";
-import { computeHeaderDiff, computeLineDiff, prettyPrintIfJSON } from "@/lib/diff";
+import {
+  MAX_DIFF_BYTES,
+  computeHeaderDiff,
+  computeLineDiff,
+  prettyPrintIfJSON,
+} from "@/lib/diff";
 
 interface DiffViewerProps {
   attempts: DeliveryAttempt[];
@@ -53,12 +58,14 @@ export default function DiffViewer({ attempts }: DiffViewerProps) {
   const leftBodyText = useMemo(() => {
     if (!resolvedBase) return "";
     if (resolvedBase.is_binary) return `[Binary response: ${resolvedBase.response_body_b64.length} base64 chars]`;
+    if (resolvedBase.response_body.length > MAX_DIFF_BYTES) return resolvedBase.response_body;
     return prettyJSON ? prettyPrintIfJSON(resolvedBase.response_body) : resolvedBase.response_body;
   }, [resolvedBase, prettyJSON]);
 
   const rightBodyText = useMemo(() => {
     if (!resolvedCompare) return "";
     if (resolvedCompare.is_binary) return `[Binary response: ${resolvedCompare.response_body_b64.length} base64 chars]`;
+    if (resolvedCompare.response_body.length > MAX_DIFF_BYTES) return resolvedCompare.response_body;
     return prettyJSON ? prettyPrintIfJSON(resolvedCompare.response_body) : resolvedCompare.response_body;
   }, [resolvedCompare, prettyJSON]);
 
@@ -240,10 +247,14 @@ export default function DiffViewer({ attempts }: DiffViewerProps) {
             </div>
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
               <pre className="max-h-72 overflow-auto rounded border border-zinc-800 bg-zinc-900/70 p-2.5 font-mono text-[11px] text-zinc-300">
-                {leftBodyText || "(empty)"}
+                {leftBodyText.length > MAX_DIFF_BYTES
+                  ? `${leftBodyText.slice(0, MAX_DIFF_BYTES)}\n… (truncated at ${MAX_DIFF_BYTES / 1024} KiB for display)`
+                  : leftBodyText || "(empty)"}
               </pre>
               <pre className="max-h-72 overflow-auto rounded border border-zinc-800 bg-zinc-900/70 p-2.5 font-mono text-[11px] text-zinc-200">
-                {rightBodyText || "(empty)"}
+                {rightBodyText.length > MAX_DIFF_BYTES
+                  ? `${rightBodyText.slice(0, MAX_DIFF_BYTES)}\n… (truncated at ${MAX_DIFF_BYTES / 1024} KiB for display)`
+                  : rightBodyText || "(empty)"}
               </pre>
             </div>
           </div>

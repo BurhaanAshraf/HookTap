@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -43,7 +44,11 @@ func (h *EventsHandler) ListByEndpoint(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpoint id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load endpoint"})
 		return
 	}
 
@@ -76,7 +81,7 @@ func (h *EventsHandler) ListByEndpoint(c *gin.Context) {
 	}
 
 	events, total, err := h.repo.ListEvents(ctx, db.EventFilter{
-		EndpointID:    endpointID,
+		EndpointID:    ep.ID,
 		Method:        strings.TrimSpace(c.Query("method")),
 		DeliveryState: strings.TrimSpace(c.Query("delivery_state")),
 		HMACVerified:  hmacVerified,
@@ -108,7 +113,11 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load event"})
 		return
 	}
 
@@ -141,9 +150,10 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		displayHeaders[k] = copied
 	}
 
-	isUTF8 := utf8.Valid(ev.RawBody)
+	// Treat payloads containing NUL bytes (\x00) as binary even though Go's utf8.Valid accepts 0x00.
+	isText := utf8.Valid(ev.RawBody) && bytes.IndexByte(ev.RawBody, 0) < 0
 	bodyText := ""
-	if isUTF8 {
+	if isText {
 		bodyText = string(ev.RawBody)
 	}
 
@@ -157,7 +167,7 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		"masked_headers":  maskedApplied,
 		"body":            bodyText,
 		"body_b64":        base64.StdEncoding.EncodeToString(ev.RawBody),
-		"is_binary":       !isUTF8,
+		"is_binary":       !isText,
 		"body_size_bytes": ev.BodySizeBytes,
 		"content_type":    ev.ContentType,
 		"source_ip":       ev.SourceIP,

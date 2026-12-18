@@ -143,6 +143,9 @@ func (r *Repository) UpdateEndpoint(ctx context.Context, p UpdateEndpointParams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if isInvalidUUIDError(err) {
+		return nil, ErrInvalidID
+	}
 	if err != nil {
 		return nil, fmt.Errorf("db: update endpoint: %w", err)
 	}
@@ -157,6 +160,9 @@ func (r *Repository) DeleteEndpoint(ctx context.Context, id, userID string) erro
 		id, userID,
 	)
 	if err != nil {
+		if isInvalidUUIDError(err) {
+			return ErrInvalidID
+		}
 		return fmt.Errorf("db: delete endpoint: %w", err)
 	}
 	if tag.RowsAffected() == 0 {

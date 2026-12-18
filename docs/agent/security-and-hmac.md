@@ -5,7 +5,8 @@
 - `HashToken(token)` / `HashTokenHex(token)` — SHA-256 digest stored in `sessions.token_hash`, `cli_tokens.token_hash`, `device_codes.device_code_hash`.
 
 ## GitHub OAuth & Browser Sessions (`services/server/internal/auth/oauth.go`)
-- **CSRF state cookie (`ht_oauth_state`):** `<nonce>|<base64url(next)>.<hex(HMAC-SHA256(SESSION_SECRET, payload))>`, `HttpOnly`, `SameSite=Lax`, `Path=/`, 10m TTL. Verified via `hmac.Equal` and expired immediately (`MaxAge=-1`) on callback regardless of outcome.
+- **CSRF state cookie (`ht_oauth_state`):** `<nonce>|<exp_unix>|<base64url(next)>.<hex(HMAC-SHA256(SESSION_SECRET, payload))>`, `HttpOnly`, `SameSite=Lax`, `Path=/`, 10m TTL. Verified via `hmac.Equal` + server-side `now <= exp_unix` check, and expired immediately (`MaxAge=-1`) on callback regardless of outcome.
+- **Production secrets (`config.Load`):** Under `APP_ENV=production`, fails fast if `ENCRYPTION_KEY`, `SESSION_SECRET` (non-default, `>= 32` bytes), or `SCHEDULER_WEBHOOK_SECRET` (non-default) is unset/default.
 - **Relative `next` validation:** Must start with `/` and NOT `//`, no `\`/`\r`/`\n`; invalid values fall back to `/dashboard`.
 - **Session cookie (`ht_session`):** 32-byte random hex token (SHA-256 hashed in `sessions`, 7d TTL), `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` enabled on TLS / HTTPS `WEB_ORIGIN` / `production`.
 - **Test-only bypass:** `POST /api/v1/auth/dev-login` mounted strictly when `APP_ENV == "test" && DEV_LOGIN_BYPASS == true`.
@@ -13,17 +14,20 @@
 ## CLI Device Code Flow (`services/server/internal/auth/device.go`)
 - `POST /api/v1/auth/device/start` → 32-byte hex `device_code` + unambiguous 8-char `XXXX-YYYY` `user_code` (15m TTL).
 - `POST /api/v1/auth/device/approve` (`RequireSession`) → normalizes `user_code` (trim+upper), issues `ht_live_<48 hex>`, atomically approves `pending` unexpired row + inserts SHA-256 hash into `cli_tokens` + stores AES-256-GCM ciphertext in `device_codes.issued_token_enc`.
-- `POST /api/v1/auth/device/poll` → atomically transitions `approved → consumed`, wipes `issued_token_enc = NULL`, returns `{ token, github_handle }` exactly once.
+- `POST /api/v1/auth/device/poll` → atomically transitions `approved → consumed`, wipes `issued_token_enc = NULL`, returns `{ token, github_handle }` once with `Cache-Control: no-store`.
 - `POST /api/v1/auth/logout` deletes browser session cookie and/or revokes Bearer CLI token (`revoked_at = now()`).
 
-## Endpoint Ownership, Slug Hygiene & Secret Non-Leakage (`internal/handler/endpoints.go`)
-- Strict ownership (`endpoint.UserID == authUser.ID`) on `/api/v1/endpoints/:id`, `/events`, `/events/:id`, and `/stream` (non-sandbox returns `404` to non-owners, `401` to unauthenticated; sandbox endpoints remain public).
+## Endpoint Ownership, Slug Hygiene & API Caps (`internal/handler/endpoints.go`, `middleware.go`)
+- Strict ownership (`endpoint.UserID == authUser.ID`) on `/api/v1/endpoints/:id`, `/events`, `/events/:id`, and `/stream` (non-sandbox returns `404` to non-owners, `401` to unauthenticated; sandbox endpoints remain public; expired events/sandboxes return `404`).
 - Custom slugs validated against `^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$` and blocked against reserved names (`api`, `in`, `auth`, `ws`, `healthz`, `dashboard`, `device`, `www`, `admin`).
+- `hmac_header_name` validated as RFC 9110 `tchar` token (1–128 chars) and blocked from colliding with `Host`, `Content-Length`, or hop-by-hop headers.
 - `hmac_secret` encrypted via AES-256-GCM on create/patch; `PATCH` uses `*string` (`nil` preserves existing secret, `""` clears it); responses expose `has_hmac_secret: bool` only.
+- Control-plane JSON routes enforce `MaxJSONBodyMiddleware(1 MiB)` (`http.MaxBytesReader`) returning `413` on `*http.MaxBytesError`; `router.SetTrustedProxies(cfg.TrustedProxies)` defaults to `nil` (anti-spoofing).
 
-## Raw-Byte Preservation & Header Hygiene (Chunk 1)
-- `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KB` sandbox / `2 MB` default), strips RFC 9110 hop-by-hop headers (plus `Connection`-nominated headers), and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id`. Optional `?unmask=true` (strictly gated by `authorizeEndpointAccess`) reveals headers with `Cache-Control: no-store`.
-- CORS middleware echoes explicit `WEB_ORIGIN` + `Access-Control-Allow-Credentials: true` (never `*`).
+## Raw-Byte Preservation, Header Hygiene & Web/CLI Safety
+- `ingress.Handler` uses `io.LimitReader(body, limit+1)` (`100 KiB` sandbox / `2 MiB` default), strips RFC 9110 hop-by-hop + case-insensitive `Connection`-nominated headers, clamps invalid CLI response status codes (`<200 || >599`) to `502`, and masks `endpoint.MaskedHeaders` at display time in `GET /api/v1/events/:id` (`?unmask=true` sets `Cache-Control: no-store`).
+- CORS middleware echoes explicit `WEB_ORIGIN` + `Vary: Origin` + `Access-Control-Allow-Credentials: true` (never `*`) and allows non-preflight `OPTIONS` webhooks through to `/in/:slug`.
+- `apps/web/lib/curl.ts` uses `curl -g` (`--globoff`), POSIX single-quote escaping, strips control chars from URL/headers, skips `@`-leading headers, and pipes binary or NUL/control-byte bodies via `base64 -d | curl ... --data-binary @-`. CLI (`cmd/connect.go`, `cmd/status.go`) escapes C0/DEL/C1 control chars before terminal output.
 
 ## HMAC Verification & Re-Signing (`services/server/internal/hmac/hmac.go`)
 - **Providers & formats (constant-time `hmac.Equal` on decoded 32-byte digests over exact `raw_body` bytes):**
@@ -39,10 +43,10 @@
 - Replaces matched JSONPath fields (`$.a.b`, `$['a']`, `$.arr[0]`, `$.arr[*]`, `$..key`, depth capped at `64`) with `"[REDACTED]"` and sets `events.is_redacted = true` only when at least one path matched.
 - Re-encodes with `json.Decoder.UseNumber()` + `json.Encoder.SetEscapeHTML(false)` (stripping trailing `\n`) so large 64-bit integers and `&`/`<`/`>` in unredacted values are preserved verbatim.
 - Live tunnel delivery forwards original unredacted bytes so `localhost` HMAC verification succeeds; PostgreSQL storage, offline drain, UI inspection, and replays use the persisted redacted bytes (`is_redacted = true` triggers UI re-sign warning).
-- Endpoint `Create`/`Patch` validate `redact_json_paths` syntax and cap (`<= 50` rules).
+- Endpoint `Create`/`Patch` validate `redact_json_paths` syntax and caps (`<= 50` rules, `<= 256B` length, `<= 32` segments, `<= 3` recursive `..` operators per rule); traversal is bounded at `100,000` steps.
 
 ## Internal Job Webhook Verification (`services/server/internal/jobs/security.go`)
-- `POST /internal/jobs/{replay,burst,retention}` guarded by `VerifyWebhookMiddleware`: caps body at `1 MiB` (`413`), verifies `X-Scheduler-Timestamp` within `±5m` skew, and verifies `X-Scheduler-Signature` (`sha256=<hex(HMAC-SHA256(SCHEDULER_WEBHOOK_SECRET, ts + "." + raw_body))>`) via `hmac.Equal`.
+- `POST /internal/jobs/{replay,burst,retention}` guarded by `VerifyWebhookMiddleware`: caps body at `1 MiB` (`413`), verifies ASCII-digit `X-Scheduler-Timestamp` within `±5m` skew via overflow-safe Unix-second bounds, and verifies `X-Scheduler-Signature` (`sha256=<hex(HMAC-SHA256(SCHEDULER_WEBHOOK_SECRET, ts + "." + raw_body))>`) via `hmac.Equal`.
 - Fails closed (`401`) if secret is empty; `config.Load()` rejects default `"dev-webhook-secret"` when `APP_ENV=production`.
 - Handlers unmarshal strictly from the verified raw bytes stored in Gin context (`RawBodyFromContext`), never re-reading `r.Body`.
-- `GET /api/v1/jobs/:job_id` enforces `record.UserID == authUser.ID` (`404` for non-owners).
+- `GET /api/v1/jobs/:job_id` enforces `record.UserID == authUser.ID` (`404` for non-owners) and stores only sanitized dispatch errors.

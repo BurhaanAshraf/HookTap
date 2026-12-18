@@ -74,7 +74,7 @@ function downloadBase64Bytes(b64: string, filename: string) {
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch {
     // ignore decode errors
   }
@@ -160,7 +160,7 @@ function SettingsForm({
           .map((s) => s.trim())
           .filter(Boolean),
         redact_json_paths: redactText
-          .split(/[,\n]/)
+          .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
       };
@@ -354,6 +354,11 @@ export default function EventDetail({
     return base64ToHexPreview(event.body_b64);
   }, [event]);
 
+  const highlightedBody = useMemo(() => {
+    if (!event || event.is_binary || !prettyBody) return null;
+    return renderHighlightedJSON(event.body);
+  }, [event, prettyBody]);
+
   return (
     <div className="flex h-full flex-col rounded-xl border border-zinc-800 bg-zinc-900/50">
       {/* Tabs & Action Bar */}
@@ -433,7 +438,11 @@ export default function EventDetail({
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-4">
         {activeTab === "settings" ? (
-          <SettingsForm key={endpoint.updated_at} endpoint={endpoint} onSaved={onEndpointUpdated} />
+          <SettingsForm
+            key={`${endpoint.id}:${endpoint.updated_at}`}
+            endpoint={endpoint}
+            onSaved={onEndpointUpdated}
+          />
         ) : !event ? (
           <div className="flex h-64 items-center justify-center text-xs text-zinc-500">
             {detailLoading
@@ -570,7 +579,7 @@ export default function EventDetail({
                 </div>
               ) : (
                 <pre className="max-h-96 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3.5 font-mono text-xs leading-relaxed text-zinc-200">
-                  {prettyBody ? renderHighlightedJSON(event.body) : event.body || "(empty body)"}
+                  {prettyBody ? highlightedBody : event.body || "(empty body)"}
                 </pre>
               )}
             </div>

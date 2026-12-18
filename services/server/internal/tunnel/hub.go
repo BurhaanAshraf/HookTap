@@ -93,6 +93,7 @@ type tunnelConn struct {
 	mu       sync.Mutex
 	closed   bool
 	closeErr error
+	closedCh chan struct{}
 	pending  map[string]chan ResponseFrame
 
 	closeOnce sync.Once
@@ -211,6 +212,7 @@ func (h *Hub) ServeWS(c *gin.Context) {
 		cancel:       tcCancel,
 		sendCh:       make(chan outboundFrame, defaultSendQueueSize),
 		writeTimeout: h.opts.WriteTimeout,
+		closedCh:     make(chan struct{}),
 		pending:      make(map[string]chan ResponseFrame),
 	}
 
@@ -232,18 +234,27 @@ func (h *Hub) ServeWS(c *gin.Context) {
 		}(old)
 	}
 
-	if h.presence != nil {
-		pCtx, pCancel := context.WithTimeout(tc.ctx, 3*time.Second)
-		_ = h.presence.SetOnline(pCtx, ep.ID, tc.ownerID, h.opts.PresenceTTL)
-		pCancel()
-	}
-
+	// Start I/O loops immediately after registration so slow/unavailable Redis presence calls
+	// never stall live forwards or WebSocket control frames.
 	tc.wg.Add(3)
 	go tc.writeLoop()
 	go tc.readLoop()
 	go tc.pingLoop(h)
 
-	if h.opts.OnConnect != nil {
+	if h.presence != nil && h.isActiveConn(ep.ID, tc) {
+		pCtx, pCancel := context.WithTimeout(tc.ctx, 3*time.Second)
+		_ = h.presence.SetOnline(pCtx, ep.ID, tc.ownerID, h.opts.PresenceTTL)
+		pCancel()
+		// Defense-in-depth for non-monotonic PresenceStores: if a newer connection superseded tc
+		// while our SetOnline was in flight, re-assert the active connection's presence.
+		if active := h.getTunnel(ep.ID); active != nil && active != tc {
+			rCtx, rCancel := context.WithTimeout(active.ctx, 2*time.Second)
+			_ = h.presence.SetOnline(rCtx, ep.ID, active.ownerID, h.opts.PresenceTTL)
+			rCancel()
+		}
+	}
+
+	if h.opts.OnConnect != nil && h.isActiveConn(ep.ID, tc) {
 		h.opts.OnConnect(ep.ID)
 	}
 
@@ -399,6 +410,11 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 	respCh, addErr := tc.registerPending(reqFrame.RequestID, h.opts.MaxInFlightPerTunnel)
 	if addErr != nil {
 		if errors.Is(addErr, ErrTunnelSaturated) {
+			// Skip recording noisy delivery_attempts rows for transient buffer_drain saturation
+			// since Drainer backs off and re-queues the event cleanly.
+			if triggerType == "buffer_drain" {
+				return nil, addErr
+			}
 			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "network_error", nil, nil, nil, elapsedMS(start), "tunnel saturated: max in-flight requests reached")
 			return &ForwardResult{Attempt: att}, addErr
 		}
@@ -416,6 +432,9 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 
 	select {
 	case tc.sendCh <- frame:
+	case <-tc.closedCh:
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected before send")
+		return &ForwardResult{Attempt: att}, ErrTunnelOffline
 	case <-tc.ctx.Done():
 		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected before send")
 		return &ForwardResult{Attempt: att}, ErrTunnelOffline
@@ -429,6 +448,9 @@ func (h *Hub) Forward(ctx context.Context, endpointID string, reqFrame RequestFr
 			att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "failed to write request frame to tunnel")
 			return &ForwardResult{Attempt: att}, ErrTunnelOffline
 		}
+	case <-tc.closedCh:
+		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected during send")
+		return &ForwardResult{Attempt: att}, ErrTunnelOffline
 	case <-tc.ctx.Done():
 		att := h.recordAttempt(ctx, endpointID, reqFrame.EventID, triggerType, "tunnel_offline", nil, nil, nil, elapsedMS(start), "tunnel disconnected during send")
 		return &ForwardResult{Attempt: att}, ErrTunnelOffline
@@ -545,6 +567,26 @@ func (h *Hub) recordAttempt(
 	return att
 }
 
+// DisconnectEndpoint evicts and closes any active tunnel for endpointID (e.g. on endpoint deletion).
+func (h *Hub) DisconnectEndpoint(endpointID string) {
+	h.mu.Lock()
+	tc := h.tunnels[endpointID]
+	if tc != nil {
+		delete(h.tunnels, endpointID)
+		h.wg.Add(1)
+	}
+	h.mu.Unlock()
+
+	if tc == nil {
+		return
+	}
+	tc.failPending(ErrTunnelOffline)
+	go func(evicted *tunnelConn) {
+		defer h.wg.Done()
+		evicted.close(CloseCodeEndpointNotOwned, "endpoint deleted", ErrTunnelOffline)
+	}(tc)
+}
+
 // Shutdown stops accepting new tunnels, closes all active tunnels with StatusGoingAway (1001),
 // fails all in-flight pending requests immediately, clears Redis presence, and waits for all
 // hub goroutines to exit (bounded by ctx).
@@ -623,6 +665,7 @@ func (tc *tunnelConn) failPending(cause error) {
 	if !tc.closed {
 		tc.closed = true
 		tc.closeErr = cause
+		close(tc.closedCh)
 	}
 	for reqID, ch := range tc.pending {
 		delete(tc.pending, reqID)

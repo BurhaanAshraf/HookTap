@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,7 +167,15 @@ func (h *Handler) DevLogin(c *gin.Context) {
 		GitHubHandle string `json:"github_handle"`
 		AvatarURL    string `json:"avatar_url"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.GitHubID == 0 || req.GitHubHandle == "" {
+	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "github_id and github_handle are required"})
+		return
+	}
+	if req.GitHubID == 0 || req.GitHubHandle == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "github_id and github_handle are required"})
 		return
 	}
@@ -232,8 +242,9 @@ func (h *Handler) isSecureCookie(c *gin.Context) bool {
 }
 
 func (h *Handler) signOAuthState(nonce, nextPath string) string {
+	exp := time.Now().UTC().Add(oauthStateTTL).Unix()
 	encodedNext := base64.RawURLEncoding.EncodeToString([]byte(nextPath))
-	payload := nonce + "|" + encodedNext
+	payload := fmt.Sprintf("%s|%d|%s", nonce, exp, encodedNext)
 	mac := hmac.New(sha256.New, []byte(h.opts.SessionSecret))
 	mac.Write([]byte(payload))
 	sig := hex.EncodeToString(mac.Sum(nil))
@@ -258,15 +269,24 @@ func (h *Handler) verifyOAuthState(cookieVal string) (nonce, nextPath string, ok
 		return "", "", false
 	}
 
-	parts := strings.SplitN(payload, "|", 2)
-	if len(parts) != 2 || parts[0] == "" {
+	parts := strings.SplitN(payload, "|", 3)
+	if len(parts) != 3 || parts[0] == "" {
 		return "", "", false
 	}
-	nextBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	expUnix, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || time.Now().UTC().Unix() > expUnix {
+		return "", "", false
+	}
+	nextBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return "", "", false
 	}
 	return parts[0], validateRelativeNext(string(nextBytes)), true
+}
+
+func isMaxBytesError(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
 }
 
 // validateRelativeNext ensures the post-login redirect is strictly a relative path

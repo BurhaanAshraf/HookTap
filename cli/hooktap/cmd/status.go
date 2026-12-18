@@ -69,7 +69,7 @@ func runStatus(cmd *cobra.Command, _ []string) error {
 		if ep.TunnelOnline {
 			state = "ONLINE"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ep.Slug, ep.Name, state, ep.IngressURL)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", sanitizeTerminal(ep.Slug), sanitizeTerminal(ep.Name), state, sanitizeTerminal(ep.IngressURL))
 	}
 	return tw.Flush()
 }

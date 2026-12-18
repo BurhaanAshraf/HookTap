@@ -29,7 +29,7 @@
 - Routes: `POST /internal/jobs/replay`, `POST /internal/jobs/burst`, `POST /internal/jobs/retention`.
 - **Middleware (`VerifyWebhookMiddleware`):**
   - Body capped at `1 MiB` (`io.LimitReader`, returns `413` if exceeded); read once and stored in Gin context (`RawBodyFromContext`) — handlers unmarshal from verified raw bytes, never `r.Body`.
-  - `X-Scheduler-Timestamp`: positive base-10 Unix seconds; rejects `|now() - ts| > 5m` (past or future) with `401`.
+  - `X-Scheduler-Timestamp`: ASCII-digit positive base-10 Unix seconds; rejects `|now() - ts| > 5m` (past or future) via overflow-safe bounds check with `401`.
   - `X-Scheduler-Signature`: `sha256=<hex(HMAC-SHA256(SCHEDULER_WEBHOOK_SECRET, ts + "." + raw_body))>` verified via `hmac.Equal`. Fails closed (`401`) if secret is empty.
 
 ## Idempotency, Concurrency Caps & Job Status (`jobs/idempotency.go`, `jobs/executor.go`, `handler/jobs.go`)
@@ -37,11 +37,11 @@
   - `POST /api/v1/events/:id/schedule-replay` (`{ delay_sec }` `1..86400`, allowed offline) → `202`. Initial `job:result:{job_id}` TTL = `max(1h, delay_sec + 1h)`; refreshed to `1h` on `running`/`completed`/`failed`.
   - `POST /api/v1/endpoints/:id/bulk-replay` (`{ event_ids }` `1..50`, ownership verified under `:id`, preflight `409 TUNNEL_OFFLINE`) → `202`. Internal concurrency = `5`.
   - `POST /api/v1/events/:id/burst` (`{ count }` `1..100`, `{ concurrency }` `1..20`, preflight `409 TUNNEL_OFFLINE`, pre-acquires `lock:burst:{endpoint_id}` or `409 BURST_ALREADY_RUNNING`, immediately released if `Dispatch` fails) → `202`.
-  - `GET /api/v1/jobs/:job_id` → owner-scoped status & aggregate summary (`404` for non-owners or expired records).
+  - `GET /api/v1/jobs/:job_id` → owner-scoped status & aggregate summary (`404` for non-owners or expired records; dispatch failures store sanitized error string).
 - **Idempotency & Locks:**
   - Replay events: `idem:replay:{job_id}:{event_id}` (`SET NX EX 86400`, `24h`). Duplicate callback skips event (`skipped_duplicate++`) and returns `200`.
-  - Burst jobs: `idem:burst:{job_id}` (`1h` Lua state machine). Duplicate callback while in-flight returns `200 { job_id, status: "running", duplicate: true }`; after completion returns `200 { job_id, status: "completed", duplicate: true, summary }`.
-  - Per-endpoint burst lock: `lock:burst:{endpoint_id}` (`120s` TTL). Lua acquire allows same `job_id` re-entry (pre-acquired at API layer); `defer` compare-and-delete release and final `job:result:{job_id}` persistence run under `context.WithoutCancel(ctx)` + `2s` timeout.
+  - Burst jobs: `idem:burst:{job_id}` (`1h` Lua state machine). Duplicate callback while in-flight returns `200 { job_id, status: "running", duplicate: true }`; after completion returns `200 { job_id, status: "completed", duplicate: true, summary }`. Retryable lock conflict (`ErrBurstAlreadyRunning`) releases `idem:burst:{job_id}` so a subsequent retry can execute cleanly.
+  - Per-endpoint burst lock: `lock:burst:{endpoint_id}` (`120s` TTL). Lua acquire allows same `job_id` re-entry (pre-acquired at API layer); early `GetEventByID`/sandbox/`EndpointID`-mismatch errors release pre-acquired lock immediately; `defer` compare-and-delete release and final `job:result:{job_id}` persistence run under `context.WithoutCancel(ctx)` + `2s` timeout.
 - **Attempts & Delivery State:**
   - Scheduled & bulk replays record `delivery_attempts.trigger_type = 'scheduled_replay'` (inserting `status = 'tunnel_offline'` if offline at execution time); bursts record `'burst_test'`.
   - Neither mutates `events.delivery_state`. Mid-run `ErrTunnelOffline` halts remaining batch/burst dispatches via shared `disconnected atomic.Bool`.

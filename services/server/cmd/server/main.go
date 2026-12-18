@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,7 +106,9 @@ func main() {
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).
 		WithTunnelStatus(tunnelHub).
-		WithBufferCounter(bufferStore)
+		WithTunnelDisconnector(tunnelHub).
+		WithBufferCounter(bufferStore).
+		WithBufferClearer(bufferStore)
 	eventsHandler := handler.NewEventsHandler(repo)
 	replaysHandler := handler.NewReplaysHandler(repo, tunnelHub, cipher, cfg.MaxBodyBytes)
 	sseHandler := sse.NewStreamHandler(repo, rdb)
@@ -131,6 +134,9 @@ func main() {
 	}
 
 	router := gin.New()
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("set trusted proxies: %v", err)
+	}
 	router.Use(gin.Logger(), gin.Recovery())
 	router.Use(corsMiddleware(cfg.WebOrigin))
 	router.Use(ingress.WildcardSubdomainMiddleware(cfg.WildcardIngressDomain, ingressHandler))
@@ -148,6 +154,8 @@ func main() {
 		v1.GET("/healthz", healthHandler.Healthz)
 		v1.POST("/sandbox", sandboxHandler.Create)
 
+		jsonBodyLimit := handler.MaxJSONBodyMiddleware(handler.DefaultMaxJSONBodyBytes)
+
 		// Auth (GitHub OAuth + CLI Device Code)
 		authGroup := v1.Group("/auth")
 		{
@@ -156,10 +164,10 @@ func main() {
 			authGroup.POST("/logout", authHandler.Logout)
 			authGroup.GET("/me", authHandler.RequireAuth(), authHandler.Me)
 			authGroup.POST("/device/start", authHandler.DeviceStart)
-			authGroup.POST("/device/approve", authHandler.RequireSession(), authHandler.DeviceApprove)
-			authGroup.POST("/device/poll", authHandler.DevicePoll)
+			authGroup.POST("/device/approve", jsonBodyLimit, authHandler.RequireSession(), authHandler.DeviceApprove)
+			authGroup.POST("/device/poll", jsonBodyLimit, authHandler.DevicePoll)
 			if cfg.AppEnv == "test" && cfg.DevLoginBypass {
-				authGroup.POST("/dev-login", authHandler.DevLogin)
+				authGroup.POST("/dev-login", jsonBodyLimit, authHandler.DevLogin)
 			}
 		}
 
@@ -167,9 +175,9 @@ func main() {
 		endpointsGroup := v1.Group("/endpoints", authHandler.RequireAuth())
 		{
 			endpointsGroup.GET("", endpointsHandler.List)
-			endpointsGroup.POST("", endpointsHandler.Create)
+			endpointsGroup.POST("", jsonBodyLimit, endpointsHandler.Create)
 			endpointsGroup.GET("/:id", endpointsHandler.GetByID)
-			endpointsGroup.PATCH("/:id", endpointsHandler.Patch)
+			endpointsGroup.PATCH("/:id", jsonBodyLimit, endpointsHandler.Patch)
 			endpointsGroup.DELETE("/:id", endpointsHandler.Delete)
 		}
 
@@ -181,9 +189,9 @@ func main() {
 		v1.POST("/events/:id/replay", authHandler.RequireAuth(), replaysHandler.Replay)
 
 		// Chunk 6: Scheduled Replay, Bulk Replay, Burst Testing & Job Status
-		v1.POST("/events/:id/schedule-replay", authHandler.RequireAuth(), jobsAPIHandler.ScheduleReplay)
-		v1.POST("/endpoints/:id/bulk-replay", authHandler.RequireAuth(), jobsAPIHandler.BulkReplay)
-		v1.POST("/events/:id/burst", authHandler.RequireAuth(), jobsAPIHandler.Burst)
+		v1.POST("/events/:id/schedule-replay", jsonBodyLimit, authHandler.RequireAuth(), jobsAPIHandler.ScheduleReplay)
+		v1.POST("/endpoints/:id/bulk-replay", jsonBodyLimit, authHandler.RequireAuth(), jobsAPIHandler.BulkReplay)
+		v1.POST("/events/:id/burst", jsonBodyLimit, authHandler.RequireAuth(), jobsAPIHandler.Burst)
 		v1.GET("/jobs/:job_id", authHandler.RequireAuth(), jobsAPIHandler.GetJob)
 	}
 
@@ -225,6 +233,7 @@ func main() {
 	if err := tunnelHub.Shutdown(shutdownCtx); err != nil {
 		log.Printf("tunnel hub shutdown error: %v", err)
 	}
+	sseHandler.Shutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 		os.Exit(1)
@@ -233,6 +242,7 @@ func main() {
 
 func corsMiddleware(allowedOrigin string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		c.Header("Vary", "Origin")
 		origin := c.GetHeader("Origin")
 		if origin != "" && origin == allowedOrigin {
 			c.Header("Access-Control-Allow-Origin", origin)
@@ -241,8 +251,13 @@ func corsMiddleware(allowedOrigin string) gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		}
 		if c.Request.Method == http.MethodOptions {
-			c.AbortWithStatus(http.StatusNoContent)
-			return
+			// Never swallow HTTP OPTIONS webhooks destined for /in/:slug (unless it is an explicit browser CORS preflight).
+			isIngressPath := strings.HasPrefix(c.Request.URL.Path, "/in/")
+			isCORSPreflight := origin != "" && c.GetHeader("Access-Control-Request-Method") != ""
+			if !isIngressPath || isCORSPreflight {
+				c.AbortWithStatus(http.StatusNoContent)
+				return
+			}
 		}
 		c.Next()
 	}

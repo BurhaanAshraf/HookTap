@@ -61,6 +61,16 @@ type BufferLenChecker interface {
 	LenMap(ctx context.Context, endpointIDs []string) (map[string]int64, error)
 }
 
+// TunnelDisconnector evicts an active CLI WebSocket tunnel (e.g. when an endpoint is deleted).
+type TunnelDisconnector interface {
+	DisconnectEndpoint(endpointID string)
+}
+
+// BufferClearer deletes an endpoint's Redis offline buffer queue.
+type BufferClearer interface {
+	Clear(ctx context.Context, endpointID string) error
+}
+
 // EndpointResponse is the public API DTO; it never exposes encrypted_hmac_secret or plaintext secret.
 type EndpointResponse struct {
 	ID                string     `json:"id"`
@@ -83,11 +93,13 @@ type EndpointResponse struct {
 
 // EndpointsHandler handles authenticated Endpoint CRUD.
 type EndpointsHandler struct {
-	store          EndpointStore
-	cipher         *crypto.Cipher
-	ingressBaseURL string
-	tunnelStatus   TunnelStatusChecker
-	bufferCounter  BufferLenChecker
+	store              EndpointStore
+	cipher             *crypto.Cipher
+	ingressBaseURL     string
+	tunnelStatus       TunnelStatusChecker
+	tunnelDisconnector TunnelDisconnector
+	bufferCounter      BufferLenChecker
+	bufferClearer      BufferClearer
 }
 
 // NewEndpointsHandler creates an EndpointsHandler.
@@ -108,6 +120,18 @@ func (h *EndpointsHandler) WithTunnelStatus(checker TunnelStatusChecker) *Endpoi
 // WithBufferCounter attaches a BufferLenChecker to populate buffered_count fields.
 func (h *EndpointsHandler) WithBufferCounter(counter BufferLenChecker) *EndpointsHandler {
 	h.bufferCounter = counter
+	return h
+}
+
+// WithTunnelDisconnector attaches a TunnelDisconnector invoked when endpoints are deleted.
+func (h *EndpointsHandler) WithTunnelDisconnector(d TunnelDisconnector) *EndpointsHandler {
+	h.tunnelDisconnector = d
+	return h
+}
+
+// WithBufferClearer attaches a BufferClearer invoked when endpoints are deleted.
+func (h *EndpointsHandler) WithBufferClearer(c BufferClearer) *EndpointsHandler {
+	h.bufferClearer = c
 	return h
 }
 
@@ -197,6 +221,10 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		MaskedHeaders     []string `json:"masked_headers"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
@@ -260,13 +288,21 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		masked = defaultMaskedHeaders
 	}
 
+	headerName := normalizeOptionalHeader(req.HMACHeaderName)
+	if headerName != nil {
+		if err := validateHMACHeaderName(*headerName); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	ep, err := h.store.CreateEndpoint(c.Request.Context(), db.CreateEndpointParams{
 		UserID:              user.ID,
 		Slug:                slug,
 		Name:                name,
 		OfflineStatusCode:   offlineCode,
 		HMACProvider:        provider,
-		HMACHeaderName:      normalizeOptionalHeader(req.HMACHeaderName),
+		HMACHeaderName:      headerName,
 		EncryptedHMACSecret: encSecret,
 		RedactJSONPaths:     req.RedactJSONPaths,
 		MaskedHeaders:       masked,
@@ -293,11 +329,11 @@ func (h *EndpointsHandler) GetByID(c *gin.Context) {
 
 	ep, err := h.store.GetEndpointByID(c.Request.Context(), c.Param("id"))
 	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidID) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
-		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load endpoint"})
 		return
 	}
 	if ep.IsSandbox || ep.UserID == nil || *ep.UserID != user.ID {
@@ -329,7 +365,15 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	ep, err := h.store.GetEndpointByID(ctx, c.Param("id"))
-	if err != nil || ep.IsSandbox || ep.UserID == nil || *ep.UserID != user.ID {
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load endpoint"})
+		return
+	}
+	if ep.IsSandbox || ep.UserID == nil || *ep.UserID != user.ID {
 		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 		return
 	}
@@ -344,6 +388,10 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 		MaskedHeaders     []string `json:"masked_headers"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
@@ -380,6 +428,12 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 	headerName := ep.HMACHeaderName
 	if req.HMACHeaderName != nil {
 		headerName = normalizeOptionalHeader(req.HMACHeaderName)
+		if headerName != nil {
+			if err := validateHMACHeaderName(*headerName); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+		}
 	}
 
 	// *string semantics: nil preserves existing secret, "" clears it, non-empty encrypts new secret.
@@ -452,13 +506,24 @@ func (h *EndpointsHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	if err := h.store.DeleteEndpoint(c.Request.Context(), c.Param("id"), user.ID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+	endpointID := c.Param("id")
+	if err := h.store.DeleteEndpoint(c.Request.Context(), endpointID, user.ID); err != nil {
+		if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidID) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
-		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete endpoint"})
 		return
+	}
+
+	// Evict any active CLI tunnel and clean up buffered queue keys for the deleted endpoint.
+	if h.tunnelDisconnector != nil {
+		h.tunnelDisconnector.DisconnectEndpoint(endpointID)
+	}
+	if h.bufferClearer != nil {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 2*time.Second)
+		_ = h.bufferClearer.Clear(cleanCtx, endpointID)
+		cancel()
 	}
 
 	c.Status(http.StatusNoContent)
@@ -483,4 +548,46 @@ func normalizeOptionalHeader(v *string) *string {
 		return nil
 	}
 	return &trimmed
+}
+
+var forbiddenHMACHeaders = map[string]struct{}{
+	"host":                {},
+	"content-length":      {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+// validateHMACHeaderName ensures hmac_header_name is a valid RFC 9110 HTTP token (tchar)
+// and does not collide with Host, Content-Length, or hop-by-hop headers.
+func validateHMACHeaderName(name string) error {
+	if len(name) == 0 || len(name) > 128 {
+		return errors.New("hmac_header_name must be 1-128 characters")
+	}
+	for i := 0; i < len(name); i++ {
+		if !isHTTPTokenChar(name[i]) {
+			return errors.New("hmac_header_name contains invalid HTTP header characters")
+		}
+	}
+	if _, forbidden := forbiddenHMACHeaders[strings.ToLower(name)]; forbidden {
+		return fmt.Errorf("hmac_header_name %q is not allowed", name)
+	}
+	return nil
+}
+
+func isHTTPTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
 }

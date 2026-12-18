@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -132,6 +133,9 @@ func (r *Repository) GetEndpointByID(ctx context.Context, id string) (*Endpoint,
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if isInvalidUUIDError(err) {
+		return nil, ErrInvalidID
+	}
 	return ep, err
 }
 
@@ -207,8 +211,11 @@ func (r *Repository) ListEvents(ctx context.Context, f EventFilter) ([]EventSumm
 	}
 	if f.Query != "" {
 		pattern := "%" + f.Query + "%"
+		// Fast path: when raw_body contains no NUL byte (0x00), convert directly via LATIN1.
+		// Fallback: filter out '00' byte pairs on the hex encoding so Postgres UTF-8 TEXT never
+		// crashes with SQLSTATE 22021 (invalid byte sequence 0x00) on binary/gzipped payloads.
 		where = append(where, fmt.Sprintf(
-			"(subpath ILIKE $%d OR query_string ILIKE $%d OR content_type ILIKE $%d OR (octet_length(raw_body) <= 65536 AND convert_from(raw_body, 'LATIN1') ILIKE $%d))",
+			`(subpath ILIKE $%d OR query_string ILIKE $%d OR content_type ILIKE $%d OR (octet_length(raw_body) <= 65536 AND (CASE WHEN position(decode('00', 'hex') IN raw_body) = 0 THEN convert_from(raw_body, 'LATIN1') ELSE convert_from(decode((SELECT coalesce(string_agg(m[1], ''), '') FROM regexp_matches(encode(raw_body, 'hex'), '..', 'g') AS m WHERE m[1] <> '00'), 'hex'), 'LATIN1') END) ILIKE $%d))`,
 			argIdx, argIdx, argIdx, argIdx,
 		))
 		args = append(args, pattern)
@@ -271,6 +278,8 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 		FROM events e
 		JOIN endpoints ep ON ep.id = e.endpoint_id
 		WHERE e.id = $1
+		  AND e.expires_at > now()
+		  AND (ep.expires_at IS NULL OR ep.expires_at > now())
 	`
 	var (
 		ev           Event
@@ -289,6 +298,9 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, ErrNotFound
+	}
+	if isInvalidUUIDError(err) {
+		return nil, nil, ErrInvalidID
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("db: get event: %w", err)
@@ -326,4 +338,9 @@ func scanEndpoint(row pgx.Row) (*Endpoint, error) {
 		return nil, fmt.Errorf("db: unmarshal masked_headers: %w", err)
 	}
 	return &ep, nil
+}
+
+func isInvalidUUIDError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "22P02"
 }

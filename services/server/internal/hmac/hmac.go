@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -194,12 +195,22 @@ func verifyStripeSignature(secret, rawBody []byte, headerVal string) bool {
 }
 
 func firstHeaderValue(headers map[string][]string, name string) string {
+	// Check exact-case key first for O(1) deterministic match.
+	if vals, ok := headers[name]; ok && len(vals) > 0 {
+		return vals[0]
+	}
+	// Collect case-insensitive matches and sort keys so lookup is always deterministic.
+	var matches []string
 	for k, vals := range headers {
 		if strings.EqualFold(k, name) && len(vals) > 0 {
-			return vals[0]
+			matches = append(matches, k)
 		}
 	}
-	return ""
+	if len(matches) == 0 {
+		return ""
+	}
+	slices.Sort(matches)
+	return headers[matches[0]][0]
 }
 
 func cloneHeadersWithout(headers map[string][]string, dropName string) map[string][]string {

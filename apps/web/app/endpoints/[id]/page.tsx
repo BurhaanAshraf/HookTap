@@ -45,6 +45,12 @@ function upsertEvent(prev: EventSummary[], incoming: EventSummary): EventSummary
 export default function EndpointInspectorPage() {
   const params = useParams<{ id: string }>();
   const endpointId = typeof params?.id === "string" ? params.id : "";
+  // Remount workspace cleanly whenever endpointId changes so zero events, unmasked headers,
+  // checked bulk-replay IDs, or in-flight SSE/fetch requests can ever bleed across endpoints.
+  return <EndpointInspectorWorkspace key={endpointId} endpointId={endpointId} />;
+}
+
+function EndpointInspectorWorkspace({ endpointId }: { endpointId: string }) {
 
   const [endpoint, setEndpoint] = useState<Endpoint | null>(null);
   const [endpointLoading, setEndpointLoading] = useState(true);
@@ -92,6 +98,17 @@ export default function EndpointInspectorPage() {
   const filtersRef = useRef<EventFilters>(filters);
   const selectedIdRef = useRef<string | null>(selectedId);
   const unmaskRef = useRef<boolean>(unmaskHeaders);
+  const knownEventIdsRef = useRef<Set<string>>(new Set());
+  const workspaceAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    workspaceAbortRef.current = ctrl;
+    return () => {
+      ctrl.abort();
+      workspaceAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     filtersRef.current = filters;
@@ -148,7 +165,7 @@ export default function EndpointInspectorPage() {
     [endpointId]
   );
 
-  // Initial endpoint fetch + visibility-aware 10s status poll for tunnel_online & buffered_count.
+  // Initial endpoint fetch; stops cleanly on 401/404.
   useEffect(() => {
     if (!endpointId) return;
     const ctrl = new AbortController();
@@ -173,6 +190,17 @@ export default function EndpointInspectorPage() {
         if (!ctrl.signal.aborted) setEndpointLoading(false);
       });
 
+    return () => {
+      ctrl.abort();
+    };
+  }, [endpointId]);
+
+  const canStreamAndPoll = endpoint !== null && !authRequired && !endpointError;
+
+  // Visibility-aware 10s status poll for tunnel_online & buffered_count; only runs while endpoint is valid.
+  useEffect(() => {
+    if (!canStreamAndPoll) return;
+    const ctrl = new AbortController();
     const interval = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshEndpointMeta(ctrl.signal);
@@ -183,7 +211,7 @@ export default function EndpointInspectorPage() {
       ctrl.abort();
       window.clearInterval(interval);
     };
-  }, [endpointId, refreshEndpointMeta]);
+  }, [canStreamAndPoll, refreshEndpointMeta]);
 
   // Fetch filtered event list whenever endpointId, filters, or manual refreshNonce change.
   useEffect(() => {
@@ -200,7 +228,9 @@ export default function EndpointInspectorPage() {
     })
       .then((res) => {
         if (ctrl.signal.aborted) return;
-        setEvents(res.events.slice(0, MAX_EVENTS_IN_MEMORY));
+        const capped = res.events.slice(0, MAX_EVENTS_IN_MEMORY);
+        knownEventIdsRef.current = new Set(capped.map((e) => e.id));
+        setEvents(capped);
         setTotalEvents(res.total);
         setHasPendingSearchEvents(false);
         setSelectedId((prev) => {
@@ -284,11 +314,13 @@ export default function EndpointInspectorPage() {
   }, [selectedId, unmaskHeaders]);
 
   // Authenticated EventSource SSE stream (withCredentials: true).
-  // Reads active filters/selection via refs so SSE never reconnects on filter or selection changes.
+  // Gated on canStreamAndPoll so 401/404 never opens an infinite reconnect loop;
+  // reads active filters/selection via refs so SSE never reconnects on filter or selection changes.
   useEffect(() => {
-    if (!endpointId) return;
+    if (!endpointId || !canStreamAndPoll) return;
     let cancelled = false;
     let metaDebounceTimer: number | null = null;
+    const sseFetchCtrl = new AbortController();
 
     const source = new EventSource(getStreamURL(endpointId), { withCredentials: true });
 
@@ -316,8 +348,12 @@ export default function EndpointInspectorPage() {
           });
           setHasPendingSearchEvents(true);
         } else if (matchesClientFilters(incoming, activeFilters)) {
+          const isNewEvent = !knownEventIdsRef.current.has(incoming.id);
+          knownEventIdsRef.current.add(incoming.id);
           setEvents((prev) => upsertEvent(prev, incoming));
-          setTotalEvents((t) => t + 1);
+          if (isNewEvent) {
+            setTotalEvents((t) => t + 1);
+          }
           setSelectedId((prev) => prev ?? incoming.id);
         } else {
           // If an existing row changed state so it no longer matches, still update in place if visible.
@@ -332,13 +368,13 @@ export default function EndpointInspectorPage() {
 
         // If the currently selected event updated (e.g., buffered -> delivered), refresh its detail & attempts.
         if (selectedIdRef.current === incoming.id) {
-          void loadEventAndAttempts(incoming.id, unmaskRef.current);
+          void loadEventAndAttempts(incoming.id, unmaskRef.current, sseFetchCtrl.signal);
         }
 
         // Debounced refresh of tunnel_online & buffered_count.
         if (metaDebounceTimer !== null) window.clearTimeout(metaDebounceTimer);
         metaDebounceTimer = window.setTimeout(() => {
-          if (!cancelled) void refreshEndpointMeta();
+          if (!cancelled) void refreshEndpointMeta(sseFetchCtrl.signal);
         }, 500);
       } catch {
         // ignore malformed SSE payload
@@ -351,10 +387,11 @@ export default function EndpointInspectorPage() {
 
     return () => {
       cancelled = true;
+      sseFetchCtrl.abort();
       if (metaDebounceTimer !== null) window.clearTimeout(metaDebounceTimer);
       source.close();
     };
-  }, [endpointId, loadEventAndAttempts, refreshEndpointMeta]);
+  }, [endpointId, canStreamAndPoll, loadEventAndAttempts, refreshEndpointMeta]);
 
   const handleSelectEvent = useCallback((id: string) => {
     setSelectedId(id);
@@ -380,7 +417,7 @@ export default function EndpointInspectorPage() {
       const code = attempt.response_status_code ?? attempt.status;
       setReplayNotice(`Replay completed: ${code} (${attempt.duration_ms}ms) · ${attempt.trigger_type}`);
       setActiveTab("attempts");
-      void refreshEndpointMeta();
+      void refreshEndpointMeta(workspaceAbortRef.current?.signal);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === "TUNNEL_OFFLINE") {
         setReplayOffline(true);
@@ -674,7 +711,7 @@ export default function EndpointInspectorPage() {
                   `Edited replay completed: ${attempt.response_status_code ?? attempt.status} (${attempt.duration_ms}ms)`
                 );
                 setActiveTab("attempts");
-                void refreshEndpointMeta();
+                void refreshEndpointMeta(workspaceAbortRef.current?.signal);
               }}
             />
           )}
@@ -687,9 +724,13 @@ export default function EndpointInspectorPage() {
               onClose={() => setShowBurstModal(false)}
               onBulkComplete={() => {
                 if (selectedId) {
-                  void loadEventAndAttempts(selectedId, unmaskHeaders);
+                  void loadEventAndAttempts(
+                    selectedId,
+                    unmaskHeaders,
+                    workspaceAbortRef.current?.signal
+                  );
                 }
-                void refreshEndpointMeta();
+                void refreshEndpointMeta(workspaceAbortRef.current?.signal);
               }}
             />
           )}

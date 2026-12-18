@@ -13,7 +13,19 @@ type RateLimiter interface {
 	Allow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfterSec int, err error)
 }
 
-// RedisRateLimiter implements RateLimiter using Redis INCR + EXPIRE.
+// allowScript atomically increments the rate-limit key and ensures/repairs its TTL
+// so a crash or network blip between INCR and EXPIRE can never permanently lock out a client.
+var allowScript = redis.NewScript(`
+local count = redis.call("INCR", KEYS[1])
+local ttl = redis.call("TTL", KEYS[1])
+if count == 1 or ttl < 0 then
+	redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+	ttl = tonumber(ARGV[1])
+end
+return {count, ttl}
+`)
+
+// RedisRateLimiter implements RateLimiter using an atomic Redis Lua INCR + EXPIRE script.
 type RedisRateLimiter struct {
 	rdb *redis.Client
 }
@@ -25,24 +37,26 @@ func NewRedisRateLimiter(rdb *redis.Client) *RedisRateLimiter {
 
 // Allow increments the counter for key and returns whether it is within limit.
 func (r *RedisRateLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error) {
-	count, err := r.rdb.Incr(ctx, key).Result()
+	windowSec := int64(window.Seconds())
+	if windowSec < 1 {
+		windowSec = 1
+	}
+
+	vals, err := allowScript.Run(ctx, r.rdb, []string{key}, windowSec).Int64Slice()
 	if err != nil {
-		return false, 0, fmt.Errorf("ratelimit: incr %s: %w", key, err)
+		return false, 0, fmt.Errorf("ratelimit: allow %s: %w", key, err)
 	}
-	if count == 1 {
-		if err := r.rdb.Expire(ctx, key, window).Err(); err != nil {
-			return false, 0, fmt.Errorf("ratelimit: expire %s: %w", key, err)
-		}
+	if len(vals) < 2 {
+		return false, 0, fmt.Errorf("ratelimit: unexpected lua result for %s", key)
 	}
+	count := vals[0]
+	ttl := vals[1]
+
 	if int(count) <= limit {
 		return true, 0, nil
 	}
 
-	ttl, err := r.rdb.TTL(ctx, key).Result()
-	if err != nil || ttl <= 0 {
-		return false, int(window.Seconds()), nil
-	}
-	retryAfter := int(ttl.Seconds())
+	retryAfter := int(ttl)
 	if retryAfter < 1 {
 		retryAfter = 1
 	}

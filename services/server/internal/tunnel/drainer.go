@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	DefaultDrainConcurrency  = 5
-	DefaultDrainPaceInterval = 50 * time.Millisecond
+	DefaultDrainConcurrency    = 5
+	DefaultDrainPaceInterval   = 50 * time.Millisecond
+	defaultSaturationBackoff   = 200 * time.Millisecond
+	maxSaturationBackoff       = 1 * time.Second
 )
 
 // DrainForwarder is the subset of Hub required by Drainer.
@@ -145,6 +147,8 @@ func (d *Drainer) drainOnce(endpointID string) {
 	sem := make(chan struct{}, d.opts.Concurrency)
 	var workersWg sync.WaitGroup
 	var disconnected atomic.Bool
+	var saturated atomic.Bool
+	satStreak := 0
 	first := true
 
 popLoop:
@@ -156,13 +160,29 @@ popLoop:
 			break
 		}
 
-		if !first && d.opts.PaceInterval > 0 {
-			timer := time.NewTimer(d.opts.PaceInterval)
+		if saturated.Swap(false) {
+			satStreak++
+			backoff := defaultSaturationBackoff * time.Duration(satStreak)
+			if backoff > maxSaturationBackoff {
+				backoff = maxSaturationBackoff
+			}
+			timer := time.NewTimer(backoff)
 			select {
 			case <-timer.C:
 			case <-d.stopPopCtx.Done():
 				timer.Stop()
 				break popLoop
+			}
+		} else {
+			satStreak = 0
+			if !first && d.opts.PaceInterval > 0 {
+				timer := time.NewTimer(d.opts.PaceInterval)
+				select {
+				case <-timer.C:
+				case <-d.stopPopCtx.Done():
+					timer.Stop()
+					break popLoop
+				}
 			}
 		}
 
@@ -189,21 +209,21 @@ popLoop:
 		go func(evID string) {
 			defer workersWg.Done()
 			defer func() { <-sem }()
-			d.deliverOne(endpointID, evID, &disconnected)
+			d.deliverOne(endpointID, evID, &disconnected, &saturated)
 		}(eventID)
 	}
 
 	workersWg.Wait()
 }
 
-func (d *Drainer) deliverOne(endpointID, eventID string, disconnected *atomic.Bool) {
+func (d *Drainer) deliverOne(endpointID, eventID string, disconnected, saturated *atomic.Bool) {
 	ev, _, err := d.events.GetEventByID(d.workCtx, eventID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			// Event was expired or deleted; skip cleanly without stalling the drain.
 			return
 		}
-		// Transient DB error: restore event to queue head so it is not lost.
+		// Transient DB error or shutdown cancellation: restore event to queue head so it is not lost.
 		d.requeueFront(endpointID, eventID)
 		return
 	}
@@ -221,10 +241,12 @@ func (d *Drainer) deliverOne(endpointID, eventID string, disconnected *atomic.Bo
 
 	res, fwdErr := d.hub.Forward(d.workCtx, endpointID, reqFrame)
 	if fwdErr != nil {
-		if errors.Is(fwdErr, ErrTunnelOffline) || errors.Is(fwdErr, ErrTunnelSaturated) {
+		if errors.Is(fwdErr, ErrTunnelOffline) || errors.Is(fwdErr, ErrTunnelSaturated) || (errors.Is(fwdErr, context.Canceled) && d.workCtx.Err() != nil) {
 			d.requeueFront(endpointID, eventID)
 			if errors.Is(fwdErr, ErrTunnelOffline) {
 				disconnected.Store(true)
+			} else if errors.Is(fwdErr, ErrTunnelSaturated) {
+				saturated.Store(true)
 			}
 			return
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -89,7 +90,11 @@ func (h *JobsHandler) ScheduleReplay(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load event"})
 		return
 	}
 	if ep.IsSandbox {
@@ -109,6 +114,10 @@ func (h *JobsHandler) ScheduleReplay(c *gin.Context) {
 		DelaySec int `json:"delay_sec"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
 		return
 	}
@@ -185,11 +194,11 @@ func (h *JobsHandler) BulkReplay(c *gin.Context) {
 	ctx := c.Request.Context()
 	ep, err := h.repo.GetEndpointByID(ctx, c.Param("id"))
 	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidID) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
-		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load endpoint"})
 		return
 	}
 	if ep.IsSandbox {
@@ -209,6 +218,10 @@ func (h *JobsHandler) BulkReplay(c *gin.Context) {
 		EventIDs []string `json:"event_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
 		return
 	}
@@ -312,7 +325,11 @@ func (h *JobsHandler) Burst(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "event not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+		if errors.Is(err, db.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event id"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load event"})
 		return
 	}
 	if ep.IsSandbox {
@@ -333,6 +350,10 @@ func (h *JobsHandler) Burst(c *gin.Context) {
 		Concurrency int `json:"concurrency"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if isMaxBytesError(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
 		return
 	}
@@ -495,6 +516,7 @@ func (h *JobsHandler) releaseBurstLockSafe(ctx context.Context, endpointID, jobI
 }
 
 func (h *JobsHandler) markDispatchFailure(ctx context.Context, jobID, userID, endpointID, eventID, jobType string, err error) {
+	log.Printf("job dispatch failed (job_id=%s type=%s endpoint_id=%s): %v", jobID, jobType, endpointID, err)
 	if h.state == nil {
 		return
 	}
@@ -511,7 +533,7 @@ func (h *JobsHandler) markDispatchFailure(ctx context.Context, jobID, userID, en
 		Status:      jobs.StatusFailed,
 		ScheduledAt: now,
 		CompletedAt: &now,
-		Error:       err.Error(),
+		Error:       "failed to dispatch job to scheduler",
 	}, jobs.DefaultJobResultTTL)
 }
 
@@ -519,7 +541,7 @@ func dedupeTrimIDs(ids []string) []string {
 	seen := make(map[string]struct{}, len(ids))
 	out := make([]string, 0, len(ids))
 	for _, raw := range ids {
-		id := strings.TrimSpace(raw)
+		id := strings.ToLower(strings.TrimSpace(raw))
 		if id == "" {
 			continue
 		}

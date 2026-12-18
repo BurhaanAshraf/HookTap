@@ -61,7 +61,7 @@ func VerifyWebhookSignature(
 	}
 
 	tsStr := strings.TrimSpace(tsHeader)
-	if tsStr == "" {
+	if !isAllASCIIDigits(tsStr) {
 		return ErrInvalidTimestamp
 	}
 	unixTS, err := strconv.ParseInt(tsStr, 10, 64)
@@ -69,11 +69,15 @@ func VerifyWebhookSignature(
 		return ErrInvalidTimestamp
 	}
 
-	delta := now.UTC().Sub(time.Unix(unixTS, 0).UTC())
-	if delta < 0 {
-		delta = -delta
+	// Overflow-safe skew check: avoid time.Sub saturation to math.MinInt64 (where -delta == delta < 0).
+	nowUTC := now.UTC()
+	minAllowed := nowUTC.Add(-maxSkew)
+	maxAllowed := nowUTC.Add(maxSkew)
+	if unixTS < minAllowed.Unix() || unixTS > maxAllowed.Unix() {
+		return ErrTimestampSkew
 	}
-	if delta > maxSkew {
+	tsTime := time.Unix(unixTS, 0).UTC()
+	if tsTime.Before(minAllowed) || tsTime.After(maxAllowed) {
 		return ErrTimestampSkew
 	}
 
@@ -154,4 +158,16 @@ func RawBodyFromContext(c *gin.Context) ([]byte, bool) {
 	}
 	b, ok := v.([]byte)
 	return b, ok
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

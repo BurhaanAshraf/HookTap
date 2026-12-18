@@ -6,7 +6,7 @@
 - `migrations/0001_init.sql` — 7 tables: `users`, `sessions`, `cli_tokens`, `device_codes`, `endpoints`, `events`, `delivery_attempts` + indexes.
 
 ## Repository Methods (`services/server/internal/db/`)
-- **Sandbox & Events (`repo.go`):** `CreateSandboxEndpoint`, `GetEndpointBySlug`, `GetEndpointByID`, `CountEventsByEndpoint`, `InsertEvent`, `ListEvents` (`LATIN1` binary-safe search), `GetEventByID`.
+- **Sandbox & Events (`repo.go`):** `CreateSandboxEndpoint`, `GetEndpointBySlug`, `GetEndpointByID`, `CountEventsByEndpoint`, `InsertEvent`, `ListEvents` (NUL-safe `LATIN1` binary search via `position(decode('00','hex'))` + hex-pair filter), `GetEventByID` (filters expired events & expired sandbox endpoints). All UUID lookups map PG `22P02` → `ErrInvalidID`.
 - **Auth (`auth_repo.go`):**
   - `UpsertUserByGitHub`, `GetUserByID`.
   - `CreateSession`, `GetUserBySessionHash` (`expires_at > now()`), `DeleteSessionByHash`.
@@ -21,11 +21,11 @@
 ## Redis Key Patterns & Pub/Sub Channels (Chunks 1–6)
 | Key / Channel | Type | TTL / Window | Purpose |
 | :--- | :--- | :--- | :--- |
-| `rl:sandbox:create:{ip}` | Counter (`INCR`) | `1h` (`3600s`) | Rate-limit `POST /api/v1/sandbox` (`10/hr/IP`). |
-| `rl:sandbox:ingress:{endpoint_id}:{ip}` | Counter (`INCR`) | `1m` (`60s`) | Rate-limit sandbox ingress (`30 req/min/IP`), returns `429` + `Retry-After`. |
-| `rl:jobs:{endpoint_id}` | Counter (`INCR`) | `1m` (`60s`) | Rate-limit Chunk 6 job submissions (`30 req/min/endpoint`). |
-| `sse:endpoint:{endpoint_id}` | Pub/Sub Channel | N/A | Live `EventSummary` JSON frames fanned out to `GET /api/v1/endpoints/:id/stream`. |
-| `tunnel:online:{endpoint_id}` | String (`<instanceID>:<connID>`) | `45s` (refreshed on pong) | Live tunnel presence; deleted via Lua compare-and-delete on disconnect. |
+| `rl:sandbox:create:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1h` (`3600s`) | Rate-limit `POST /api/v1/sandbox` (`10/hr/IP`); self-heals missing TTL. |
+| `rl:sandbox:ingress:{endpoint_id}:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit sandbox ingress (`30 req/min/IP`), returns `429` + `Retry-After`. |
+| `rl:jobs:{endpoint_id}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit Chunk 6 job submissions (`30 req/min/endpoint`). |
+| `sse:endpoint:{endpoint_id}` | Pub/Sub Channel | N/A | Live `EventSummary` JSON frames fanned out to `GET /api/v1/endpoints/:id/stream` (canonical `ep.ID`). |
+| `tunnel:online:{endpoint_id}` | String (`<instanceID>:<connID>`) | `45s` (refreshed on pong) | Monotonic Lua `SetOnline` (`tonumber(connID)` on same instance, overwrite across instances) & Lua compare-and-delete `SetOffline`. |
 | `buffer:{endpoint_id}` | List (`event_id` FIFO) | `EVENT_RETENTION_DAYS` (`7d` default) | Offline webhook buffer capped at `BUFFER_MAX_EVENTS` (`500`, Lua `RPUSH` + `LTRIM -500 -1` + `EXPIRE`); `LPOP` on drain, Lua `LPUSH` + `LTRIM 0 499` on mid-drain re-queue. |
 | `queue:jobs:ready` | List (`JobEnvelope` JSON) | Persistent | Immediate local job queue (`RPUSH` / `BLPOP`) when `DISPATCHER=redis`. |
 | `queue:jobs:delayed` | ZSET (score = `runAt.UnixMilli()`) | Persistent | Delayed job queue atomically promoted to `queue:jobs:ready` every `1s` via Lua. |

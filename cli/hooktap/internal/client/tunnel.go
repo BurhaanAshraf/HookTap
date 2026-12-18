@@ -268,7 +268,9 @@ func (c *TunnelClient) runSession(parentCtx context.Context, conn *websocket.Con
 
 				frame.errCh <- err
 				if err != nil {
-					closeConn(websocket.StatusGoingAway, "write error")
+					// Peer write failed (possibly half-open/dead): tear down immediately with CloseNow()
+					// instead of blocking up to 5s on a close-ack handshake.
+					closeConn(0, "")
 					sessCancel()
 					return
 				}

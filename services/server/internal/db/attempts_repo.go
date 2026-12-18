@@ -75,6 +75,9 @@ func (r *Repository) ListDeliveryAttemptsByEvent(ctx context.Context, eventID st
 	`
 	rows, err := r.pool.Query(ctx, q, eventID)
 	if err != nil {
+		if isInvalidUUIDError(err) {
+			return nil, ErrInvalidID
+		}
 		return nil, fmt.Errorf("db: list delivery attempts: %w", err)
 	}
 	defer rows.Close()
