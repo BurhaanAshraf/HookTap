@@ -2,12 +2,12 @@ version: 2
 
 project_name: hooktap
 
+env:
+  - GOWORK=off
+
 before:
   hooks:
-    - cmd: go mod download
-      dir: cli/hooktap
-      env:
-        - GOWORK=off
+    - go -C cli/hooktap mod download
 
 builds:
   - id: hooktap
@@ -16,13 +16,6 @@ builds:
     binary: hooktap
     env:
       - CGO_ENABLED=0
-      - GOWORK=off
-    flags:
-      - -trimpath
-    ldflags:
-      - -s -w
-      - -X github.com/hooktap/hooktap/cli/hooktap/cmd.Version={{.Version}}
-      - -X github.com/hooktap/hooktap/cli/hooktap/internal/config.DefaultServerURL=https://hooktap.duckdns.org
     goos:
       - linux
       - darwin
@@ -30,30 +23,35 @@ builds:
     goarch:
       - amd64
       - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/hooktap/hooktap/cli/hooktap/cmd.Version={{.Version}}
+      - -X github.com/hooktap/hooktap/cli/hooktap/internal/config.DefaultServerURL=https://hooktap.duckdns.org
 
 archives:
-  - id: hooktap
-    ids:
-      - hooktap
-    formats:
-      - tar.gz
+  - id: default
+    ids: [hooktap]
+    formats: [tar.gz]
+    name_template: "hooktap_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        formats:
-          - zip
-    name_template: "hooktap_{{ .Os }}_{{ .Arch }}"
+        formats: [zip]
 
 nfpms:
-  - id: hooktap
-    ids:
-      - hooktap
+  - id: packages
     package_name: hooktap
+    ids: [hooktap]
     vendor: HookTap
     homepage: https://hooktap.duckdns.org
-    description: HookTap — Webhook Tunnel, Live Inspector & Replay CLI
+    description: CLI tunnel for forwarding live HookTap webhooks to localhost
     formats:
       - deb
       - rpm
 
 checksum:
   name_template: "checksums.txt"
+
+changelog:
+  sort: asc
