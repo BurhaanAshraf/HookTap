@@ -9,6 +9,33 @@ Self-hosted webhook tunnel, real-time inspector, offline buffer, and replay/burs
 ![Redis 7.4](https://img.shields.io/badge/Redis-7.4-DC382D?logo=redis&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 
+## Quick Start (CLI)
+
+1. **Install `hooktap`** (macOS / Linux — downloads the latest release, verifies its SHA256 checksum against `checksums.txt`, and installs to `~/.local/bin` by default; override with `INSTALL_DIR`):
+
+```bash
+curl -fsSL https://hooktap.duckdns.org/install.sh | sh
+```
+
+For Windows, `.deb`, `.rpm`, or manual archives (`linux`/`darwin`/`windows` on `amd64`/`arm64`), download from [GitHub Releases](https://github.com/BurhaanAshraf/HookTap/releases/latest).
+
+2. **Authenticate and forward webhooks to localhost:**
+
+```bash
+hooktap login
+hooktap connect 4000
+```
+
+> Release binaries default to `https://hooktap.duckdns.org`. For a local self-hosted stack, pass `--server http://localhost:8080` or set `HOOKTAP_SERVER_URL=http://localhost:8080`.
+
+3. **Uninstall:**
+
+```bash
+rm -f ~/.local/bin/hooktap
+# Optional: remove saved CLI credentials and config
+rm -rf ~/.config/hooktap
+```
+
 ## Key Capabilities
 
 - **Multiplexed WebSocket Tunneling:** Streams concurrent webhook requests over a single CLI WebSocket (`/ws/tunnel?endpoint=<slug>`) to `localhost` without head-of-line blocking, preserving exact raw request/response bytes (`DisableCompression: true`, no redirect following).
@@ -46,20 +73,7 @@ flowchart LR
     Exec --> PG
 ```
 
-## Install the CLI
-
-Install the latest prebuilt `hooktap` binary without cloning the repository or installing Go:
-
-```bash
-# macOS / Linux (installs to ~/.local/bin by default; override with INSTALL_DIR)
-curl -fsSL https://hooktap.duckdns.org/install.sh | sh
-```
-
-Prebuilt `.deb`, `.rpm`, and `tar.gz`/`zip` archives (`linux`, `darwin`, `windows` on `amd64`/`arm64`, plus `checksums.txt`) are also published on [GitHub Releases](https://github.com/BurhaanAshraf/HookTap/releases/latest).
-
-> **Default server:** Release binaries default to `https://hooktap.duckdns.org`. When targeting a local self-hosted stack, pass `--server http://localhost:8080` or export `HOOKTAP_SERVER_URL=http://localhost:8080`.
-
-## Quick Start (Docker Compose + CLI)
+## Quick Start (Self-Hosted Docker Compose)
 
 ### 1. Start the Full Stack
 
@@ -79,7 +93,7 @@ Open the Web Inspector at **http://localhost:3000** (either click **Create Quick
 
 ### 2. Install or Build the `hooktap` CLI
 
-Use the prebuilt installer above (passing `--server http://localhost:8080` for local Compose), or build from source (defaults to `http://localhost:8080`):
+Use the prebuilt CLI installer from [Quick Start (CLI)](#quick-start-cli) (passing `--server http://localhost:8080` for local Compose), or build from source (defaults to `http://localhost:8080`):
 
 ```bash
 cd cli/hooktap

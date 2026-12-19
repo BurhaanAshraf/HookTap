@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import DashboardCliSetup from "@/components/DashboardCliSetup";
 import {
   createEndpoint,
   deleteEndpoint,
@@ -188,6 +189,8 @@ export default function DashboardPage() {
               {error}
             </div>
           )}
+
+          <DashboardCliSetup endpoints={endpoints} />
 
           {endpoints.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-10 text-center text-sm text-zinc-400">

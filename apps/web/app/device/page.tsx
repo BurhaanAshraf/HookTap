@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import CliInstallCard from "@/components/CliInstallCard";
 import { approveDeviceCode, getGitHubLoginURL, getMe, type AuthUser } from "@/lib/api";
 
 function DeviceApprovalInner() {
@@ -137,6 +138,13 @@ function DeviceApprovalInner() {
           </form>
         )}
       </div>
+
+      <CliInstallCard
+        variant="compact"
+        title="Don't have the CLI installed yet?"
+        description="Install hooktap in your terminal first, then run hooktap login to get a device code."
+        className="mt-5"
+      />
     </main>
   );
 }

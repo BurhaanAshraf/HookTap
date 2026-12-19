@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import CliInstallCard from "@/components/CliInstallCard";
 import {
   createSandbox,
   getEventDetail,
@@ -484,6 +485,14 @@ export default function QuickCaptureSandbox() {
           </div>
         </div>
       )}
+
+      {/* Compact CLI Install Card below Quick Capture */}
+      <CliInstallCard
+        title="Forward Webhooks to Localhost with the HookTap CLI"
+        description="Install the standalone CLI to tunnel persistent endpoints to your local server with offline buffering and instant replay."
+        showNextSteps
+        className="mt-6"
+      />
     </section>
   );
 }
