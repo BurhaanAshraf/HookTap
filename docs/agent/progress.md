@@ -8,8 +8,19 @@
 - **Chunk 4** (Offline Buffering, Auto-Drain, HMAC Verify/Re-Sign, Replay Engine): **DONE & VERIFIED**
 - **Chunk 5** (Next.js 16.5.2 Full Web Inspector UI): **DONE & VERIFIED**
 - **Chunk 6** (Distributed Job Scheduler Integration, Burst/Scheduled Replays, Redaction, Retention): **DONE & VERIFIED**
+- **Chunk 7** (Security Hardening: Findings 1–8, Smoke Suite & CI): **DONE & VERIFIED**
 - **Adversarial QA & Security Hardening Pass (v1):** **DONE & VERIFIED** (25/25 findings fixed: `C1–C2`, `H1–H8`, `M1–M9`, `L1–L6`)
 - **Single-VM Production Deployment (`t3.micro` + Caddy + GHCR):** **DONE & VERIFIED**
+
+## Chunk 7 Security Hardening Verified Commands & Results
+- Scoped `gofmt -l` across all Chunk 7 touched Go files (`git diff --name-only b59b3c9 -- '*.go'`): `0` diffs.
+- `go vet ./services/server/... ./cli/hooktap/...` & `go vet -tags=integration ./services/server/internal/ingress/...` → `PASS`.
+- `go test -race -count=1 ./services/server/... ./cli/hooktap/...` → `PASS` (all 16 test packages, zero data races).
+- `go test -cover ./services/server/internal/... ./cli/hooktap/internal/...` → `PASS` (`ingress` `92.3%`, `forwarder` `92.6%`, `hmac` `91.1%`, `config` `89.7%`, `jobs` `77.0%`, `tunnel` `76.5%`, `crypto` `75.8%`, `redaction` `73.0%`, `dispatcher` `67.4%`, `auth` `67.3%`, `client` `64.4%`, `handler` `59.1%`, `ratelimit` `58.4%`, `sse` `17.0%`).
+- Native Go fuzzing (`30s` each, `8.04M` total execs, `0` crashes/failures):
+  - `FuzzHMACVerifyAndSign` (`5,056,793` execs, `30.141s`), `FuzzValidatePathsAndRedactJSON` (`320,336` execs, `31.063s`), `FuzzVerifyWebhookSignature` (`686,833` execs, `30.169s`), `FuzzForwarderTargetAndHeaders` (`1,978,721` execs, `31.069s`).
+- `./scripts/smoke-security.sh` (isolated `-p hooktap-smoke`, `--env-file /dev/null`, ports `18080`/`13000`/`15432`/`16379`, auto-torn down in `45s`) → `7/7 PASS`: `/api/v1/healthz` + `0002_hmac_enforce.sql`, malicious passthrough header/CSP/MIME sanitization via CLI tunnel, non-sandbox `429` + `Retry-After`, `hmac_enforce=true` (`401` unsigned / `200` signed), sandbox permanent header masking under `?unmask=true`, `/device/start` `429`, and `TestIngressSandboxAtomicCap250ConcurrentPostgres` (`250` concurrent → exact `100` stored + `150` `429`s).
+- `apps/web`: `npm run lint`, `npm run typecheck`, `node --experimental-strip-types --test lib/*.test.mts` (`11/11 PASS`), `npm run build` → `PASS`.
 
 ## Adversarial QA & Stress Verification Results
 - `go vet ./services/server/... ./cli/hooktap/... && go test -race -count=5 ./services/server/... ./cli/hooktap/...` → `PASS` (5 consecutive race runs across all server & CLI packages incl. supersede/drainer/burst chaos, 14-route IDOR matrix, binary/gzip/NUL fidelity, OAuth expiry, config prod guards, CLI terminal sanitization).
@@ -96,7 +107,7 @@
   - `GET /device` & `GET /dashboard` → `200`
 
 ## CI & Publish Workflows (`.github/workflows/{ci,publish}.yml`)
-- **`ci.yml`:** `push` to `main` & `pull_request` (`go-test`: `go vet`, `go test -race -count=1`, CLI build; `web-check`: Node `22`, `npm ci`, `lint`, `typecheck`, `build`).
+- **`ci.yml`:** `push` to `main` & `pull_request` (`go-test`: `go vet` default + `integration` tag, `go test -race -count=1`, CLI build; `web-check`: Node `22`, `npm ci`, `lint`, `typecheck`, `lib/*.test.mts`, `build`; `security-smoke`: isolated `./scripts/smoke-security.sh`).
 - **`publish.yml`:** `push` to `main` & `workflow_dispatch`; builds & pushes `linux/amd64` images `ghcr.io/burhaanashraf/hooktap-{server,web}` (`latest`, `sha-<7hex>`) with `NEXT_PUBLIC_API_URL=` same-origin build arg for `web`.
 - **Prod deployment verification:** `go vet` + `go test -race -count=1` (`PASS`), `apps/web` `node --test lib/security.test.mts` (`4/4 PASS` on Node `26.13.1` & `node:22-alpine`), `npm run lint` + `typecheck` + `NEXT_PUBLIC_API_URL="" npm run build` (`PASS`, zero `localhost:8080` in client chunks), `docker compose -f docker-compose.prod.yml config` (`PASS` with & without `.env.prod.example`), `caddy:2-alpine caddy validate` (`PASS` with & without `ACME_EMAIL`).
 

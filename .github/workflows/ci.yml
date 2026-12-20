@@ -27,7 +27,9 @@ jobs:
             cli/hooktap/go.sum
 
       - name: Run go vet
-        run: go vet ./services/server/... ./cli/hooktap/...
+        run: |
+          go vet ./services/server/... ./cli/hooktap/...
+          go vet -tags=integration ./services/server/internal/ingress/...
 
       - name: Run go test with race detector
         run: go test -race -count=1 ./services/server/... ./cli/hooktap/...
@@ -64,5 +66,27 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Unit tests
+        run: node --experimental-strip-types --test lib/*.test.mts
+
       - name: Build
         run: npm run build
+
+  security-smoke:
+    name: Security Smoke Suite (Isolated Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            services/server/go.sum
+            cli/hooktap/go.sum
+
+      - name: Run isolated security smoke suite
+        run: ./scripts/smoke-security.sh
