@@ -230,7 +230,7 @@ export default function QuickCaptureSandbox() {
           </h1>
           <p className="mt-2 max-w-2xl text-sm text-zinc-400">
             Zero-login Quick Capture sandbox (24h TTL, 100 KB max payload, exact raw-byte storage,
-            live SSE streaming, and automatic masking of sensitive headers).
+            live SSE streaming, and permanent ingress masking of sensitive headers).
           </p>
         </div>
 
@@ -304,7 +304,9 @@ export default function QuickCaptureSandbox() {
             <div className="mt-4">
               <div className="mb-1.5 flex items-center justify-between">
                 <span className="text-xs font-medium text-zinc-400">
-                  Test with cURL (note: <code className="text-zinc-300">Authorization</code> will be masked automatically)
+                  Test with cURL (note: <code className="text-zinc-300">Authorization</code>,{" "}
+                  <code className="text-zinc-300">Cookie</code>, and{" "}
+                  <code className="text-zinc-300">X-Api-Key</code> are permanently masked at ingress)
                 </span>
                 <button
                   type="button"
@@ -423,9 +425,16 @@ export default function QuickCaptureSandbox() {
 
                   {/* Headers */}
                   <div>
-                    <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                      Headers
-                    </h3>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                        Headers
+                      </h3>
+                      {maskedSet.size > 0 && (
+                        <span className="text-[11px] text-amber-300/80">
+                          Sensitive headers permanently masked at ingress
+                        </span>
+                      )}
+                    </div>
                     <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
                       <table className="w-full text-left font-mono text-xs">
                         <tbody className="divide-y divide-zinc-800/70">

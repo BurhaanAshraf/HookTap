@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -143,5 +144,60 @@ func TestEventsHMACFilterAndUnmaskToggle(t *testing.T) {
 	rAnon.ServeHTTP(recAnon, httptest.NewRequest(http.MethodGet, "/api/v1/events/evt-1?unmask=true", nil))
 	if recAnon.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unauthenticated unmask, got %d", recAnon.Code)
+	}
+}
+
+func TestSandboxEventIgnoresUnmaskQueryParam(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ep := &db.Endpoint{
+		ID:            "ep-sb-1",
+		Slug:          "sb-unmask",
+		Name:          "Quick Capture Sandbox",
+		IsSandbox:     true,
+		MaskedHeaders: []string{"authorization", "cookie", "x-api-key"},
+	}
+	// Even if a pre-existing sandbox row still held raw header values in DB, ?unmask=true must never reveal them.
+	ev := &db.Event{
+		ID:         "evt-sb-1",
+		EndpointID: ep.ID,
+		Method:     http.MethodPost,
+		Headers: map[string][]string{
+			"Authorization": {"Bearer never_reveal_sandbox"},
+			"Cookie":        {"sid=never_reveal_cookie"},
+			"X-Api-Key":     {"sk_never_reveal"},
+			"X-Public":      {"ok"},
+		},
+		RawBody: []byte(`{"ok":true}`),
+	}
+
+	store := &stubEventStore{ep: ep, ev: ev}
+	h := handler.NewEventsHandler(store)
+	r := gin.New()
+	r.GET("/api/v1/events/:id", h.GetByID)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/events/evt-sb-1?unmask=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sandbox GET ?unmask=true: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{"never_reveal_sandbox", "never_reveal_cookie", "sk_never_reveal"} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("sandbox ?unmask=true leaked secret %q in body: %s", secret, bodyStr)
+		}
+	}
+
+	var parsed struct {
+		Headers map[string][]string `json:"headers"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &parsed)
+	for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key"} {
+		if vals := parsed.Headers[hdr]; len(vals) != 1 || vals[0] != "[MASKED]" {
+			t.Fatalf("expected sandbox %s to remain [MASKED] under ?unmask=true, got %v", hdr, vals)
+		}
+	}
+	if vals := parsed.Headers["X-Public"]; len(vals) != 1 || vals[0] != "ok" {
+		t.Fatalf("expected non-sensitive header X-Public preserved, got %v", vals)
 	}
 }

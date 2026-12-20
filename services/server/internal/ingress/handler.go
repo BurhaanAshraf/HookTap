@@ -303,6 +303,9 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	}
 
 	headers := StripHopByHopHeaders(c.Request.Header)
+	if ep.IsSandbox {
+		maskSensitiveHeaders(headers, ep.MaskedHeaders)
+	}
 	hmacVerified, hmacRejectReason := h.verifyIngressHMAC(ep, headers, rawBody)
 	if hmacRejectReason != "" {
 		log.Printf("ingress: rejecting webhook for endpoint id=%q slug=%q: hmac enforcement failed (%s)", ep.ID, ep.Slug, hmacRejectReason)
@@ -475,6 +478,29 @@ func (h *Handler) verifyIngressHMAC(ep *db.Endpoint, headers map[string][]string
 		return nil, "signature_mismatch"
 	}
 	return &verified, ""
+}
+
+var defaultSandboxMaskedHeaders = []string{"authorization", "cookie", "x-api-key"}
+
+func maskSensitiveHeaders(headers map[string][]string, maskedNames []string) {
+	if len(headers) == 0 {
+		return
+	}
+	names := maskedNames
+	if len(names) == 0 {
+		names = defaultSandboxMaskedHeaders
+	}
+	maskedSet := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			maskedSet[norm] = struct{}{}
+		}
+	}
+	for k := range headers {
+		if _, shouldMask := maskedSet[strings.ToLower(k)]; shouldMask {
+			headers[k] = []string{"[MASKED]"}
+		}
+	}
 }
 
 func (h *Handler) enforceNonSandboxLimits(c *gin.Context, ctx context.Context, endpointID string) bool {

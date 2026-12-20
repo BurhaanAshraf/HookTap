@@ -521,15 +521,20 @@ export default function EventDetail({
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   Headers ({Object.keys(event.headers).length})
                 </h3>
-                {event.masked_headers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={onToggleUnmask}
-                    className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                  >
-                    {unmaskHeaders ? "Mask sensitive headers" : "Reveal masked headers"}
-                  </button>
-                )}
+                {event.masked_headers.length > 0 &&
+                  (endpoint.is_sandbox ? (
+                    <span className="text-[11px] text-amber-300/80">
+                      Sensitive headers permanently masked at ingress
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onToggleUnmask}
+                      className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      {unmaskHeaders ? "Mask sensitive headers" : "Reveal masked headers"}
+                    </button>
+                  ))}
               </div>
               <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
                 <table className="w-full text-left font-mono text-xs">
@@ -542,7 +547,7 @@ export default function EventDetail({
                           <tr key={k}>
                             <td className="w-1/3 px-3 py-2 align-top text-zinc-400">{k}</td>
                             <td className="break-all px-3 py-2 text-zinc-200">
-                              {sensitive && !unmaskHeaders ? (
+                              {sensitive && (endpoint.is_sandbox || !unmaskHeaders) ? (
                                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
                                   [MASKED]
                                 </span>

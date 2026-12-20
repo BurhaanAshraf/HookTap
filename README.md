@@ -42,9 +42,9 @@ rm -rf ~/.config/hooktap
 - **Zero-Loss Offline Buffering & Auto-Drain:** When your CLI is disconnected, non-sandbox endpoints persist events (`202` or `503`), queue up to `500` event IDs in Redis, and automatically drain them on reconnect with bounded concurrency and pacing.
 - **Raw-Byte HMAC Verification & Edit/Re-Sign:** Constant-time HMAC-SHA256 verification and server-side re-signing for **GitHub**, **Stripe** (multi-`v1`, fresh timestamp), **Razorpay**, and **Generic** custom headers using AES-256-GCM encrypted secrets.
 - **JSONPath PII Redaction:** Redacts configured JSON fields (`$.card.number`, `$..password`, `$.items[*].ssn`) to `"[REDACTED]"` *after* HMAC verification and *before* PostgreSQL storage, while forwarding original unredacted bytes to live tunnels so localhost signature checks still pass.
-- **Real-Time Web Inspector (Next.js 16 + SSE):** Live `EventSource` stream with method/state/HMAC/body filtering, sensitive header masking (`?unmask=true` with `Cache-Control: no-store`), binary hex/base64 inspection, side-by-side response diffing, and POSIX-safe Copy as cURL (`-g`, base64 binary piping).
+- **Real-Time Web Inspector (Next.js 16 + SSE):** Live `EventSource` stream with method/state/HMAC/body filtering, sensitive header masking on user endpoints (masked by default, owner-only `?unmask=true` with `Cache-Control: no-store`), binary hex/base64 inspection, side-by-side response diffing, and POSIX-safe Copy as cURL (`-g`, base64 binary piping).
 - **Scheduled, Bulk & Burst Replay:** Schedule delayed replays (`1..86400s`), bulk-replay up to `50` events, or run concurrent burst tests (`1..100` copies, `1..20` concurrency) with latency percentiles (`min`/`avg`/`p95`/`max`) via a pluggable `JobDispatcher`.
-- **Anonymous Quick Capture Sandboxes:** Spin up 24h zero-login webhook endpoints (`POST /api/v1/sandbox`, `100 KiB` payload cap, `100` events, `30 req/min/IP`) for instant inspection.
+- **Anonymous Quick Capture Sandboxes:** Spin up 24h zero-login webhook endpoints (`POST /api/v1/sandbox`, `100 KiB` payload cap, `100` events, `30 req/min/IP`) that permanently mask sensitive headers (`Authorization`, `Cookie`, `X-Api-Key`) to `[MASKED]` at ingress before storage (`?unmask=true` is disabled on sandboxes).
 
 ## Architecture Overview
 

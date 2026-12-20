@@ -534,7 +534,7 @@ func TestSecretHygieneBoundaryCapsAndRateLimits(t *testing.T) {
 		Name:          "Sandbox",
 		IsSandbox:     true,
 		ExpiresAt:     &sbExp,
-		MaskedHeaders: []string{"authorization"},
+		MaskedHeaders: []string{"authorization", "cookie", "x-api-key"},
 	}
 	store.events["ev-1"] = &db.Event{
 		ID:         "ev-1",
@@ -748,6 +748,41 @@ func TestSecretHygieneBoundaryCapsAndRateLimits(t *testing.T) {
 	_ = json.Unmarshal(wNul.Body.Bytes(), &nulResp)
 	if !nulResp.IsBinary {
 		t.Fatalf("M2: expected NUL-containing payload to have is_binary=true")
+	}
+
+	// 8b. Sandbox ingress masks Authorization/Cookie/X-Api-Key before storage and ?unmask=true cannot reveal them.
+	wSbIng := httptest.NewRecorder()
+	reqSbIng := httptest.NewRequest(http.MethodPost, "/in/sb-1", strings.NewReader(`{"sb":true}`))
+	reqSbIng.RemoteAddr = "198.51.100.77:12345"
+	reqSbIng.Header.Set("Authorization", "Bearer sandbox_secret_auth_99")
+	reqSbIng.Header.Set("Cookie", "sid=sandbox_secret_cookie_99")
+	reqSbIng.Header.Set("X-Api-Key", "sandbox_secret_key_99")
+	r.ServeHTTP(wSbIng, reqSbIng)
+	if wSbIng.Code != http.StatusOK {
+		t.Fatalf("sandbox ingress for masking check: got %d (%s)", wSbIng.Code, wSbIng.Body.String())
+	}
+	var sbIngResp struct {
+		EventID string `json:"event_id"`
+	}
+	_ = json.Unmarshal(wSbIng.Body.Bytes(), &sbIngResp)
+	wSbGet := httptest.NewRecorder()
+	r.ServeHTTP(wSbGet, httptest.NewRequest(http.MethodGet, "/api/v1/events/"+sbIngResp.EventID+"?unmask=true", nil))
+	if wSbGet.Code != http.StatusOK {
+		t.Fatalf("sandbox GET ?unmask=true: got %d (%s)", wSbGet.Code, wSbGet.Body.String())
+	}
+	for _, leaked := range []string{"sandbox_secret_auth_99", "sandbox_secret_cookie_99", "sandbox_secret_key_99"} {
+		if strings.Contains(wSbGet.Body.String(), leaked) {
+			t.Fatalf("Finding 7: sandbox ?unmask=true leaked %q", leaked)
+		}
+	}
+	var sbEvResp struct {
+		Headers map[string][]string `json:"headers"`
+	}
+	_ = json.Unmarshal(wSbGet.Body.Bytes(), &sbEvResp)
+	for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key"} {
+		if vals := sbEvResp.Headers[hdr]; len(vals) != 1 || vals[0] != "[MASKED]" {
+			t.Fatalf("Finding 7: expected sandbox %s=[MASKED], got %v", hdr, vals)
+		}
 	}
 
 	// 9. Delete endpoint evicts active tunnel and clears buffer (L1).

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -652,5 +653,65 @@ func TestIngressRedactionAfterHMACPreservesLiveForward(t *testing.T) {
 	}
 	if !bytes.Equal(forwardedRaw, rawBody) {
 		t.Fatalf("expected live forward to receive original unredacted bytes, got %q", string(forwardedRaw))
+	}
+}
+
+func TestIngressSandboxMasksSensitiveHeadersBeforeStorageAndSSE(t *testing.T) {
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sb := &db.Endpoint{
+		ID:            "ep-sb-mask",
+		Slug:          "sb-mask-test",
+		Name:          "Sandbox Masking",
+		IsSandbox:     true,
+		MaskedHeaders: []string{"authorization", "cookie", "x-api-key"},
+		ExpiresAt:     &exp,
+	}
+	store := newMemoryStore(sb)
+	pub := &memoryPublisher{}
+	h := NewHandler(store, newMemoryLimiter(), pub, 2<<20, 7)
+	router := setupRouter(h, "")
+
+	const (
+		rawAuth   = "Bearer super_secret_sandbox_auth"
+		rawCookie = "session=secret_cookie_val"
+		rawAPIKey = "sk_live_sandbox_secret_key"
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/in/sb-mask-test", strings.NewReader(`{"ok":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", rawAuth)
+	req.Header.Set("Cookie", rawCookie)
+	req.Header.Set("X-Api-Key", rawAPIKey)
+	req.Header.Set("X-Benign", "visible-value")
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sandbox ingress: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if len(store.events) != 1 || len(pub.events) != 1 {
+		t.Fatalf("expected 1 stored event and 1 SSE summary, got db=%d sse=%d", len(store.events), len(pub.events))
+	}
+
+	ev := store.events[0]
+	for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key"} {
+		vals := ev.Headers[hdr]
+		if len(vals) != 1 || vals[0] != "[MASKED]" {
+			t.Fatalf("expected stored %s header to be [MASKED], got %v", hdr, vals)
+		}
+	}
+	if vals := ev.Headers["X-Benign"]; len(vals) != 1 || vals[0] != "visible-value" {
+		t.Fatalf("expected benign header preserved, got %v", vals)
+	}
+
+	evJSON, _ := json.Marshal(ev)
+	sseJSON, _ := json.Marshal(pub.events[0])
+	for _, rawSecret := range []string{rawAuth, rawCookie, rawAPIKey} {
+		if strings.Contains(string(evJSON), rawSecret) {
+			t.Fatalf("raw sandbox header %q leaked into stored event JSON: %s", rawSecret, string(evJSON))
+		}
+		if strings.Contains(string(sseJSON), rawSecret) {
+			t.Fatalf("raw sandbox header %q leaked into published SSE summary: %s", rawSecret, string(sseJSON))
+		}
 	}
 }
