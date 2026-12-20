@@ -13,7 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrNotFound = errors.New("db: record not found")
+var (
+	ErrNotFound               = errors.New("db: record not found")
+	ErrSandboxEventCapReached = errors.New("db: sandbox event cap reached")
+)
 
 // Endpoint represents a row in the endpoints table.
 type Endpoint struct {
@@ -178,6 +181,63 @@ func (r *Repository) InsertEvent(ctx context.Context, ev *Event) error {
 	).Scan(&ev.ID, &ev.ReceivedAt)
 	if err != nil {
 		return fmt.Errorf("db: insert event: %w", err)
+	}
+	return nil
+}
+
+// InsertEventWithCap atomically checks that the endpoint has fewer than maxEvents stored events
+// and inserts ev within a single transaction serialized per endpoint via pg_advisory_xact_lock.
+// Returns ErrSandboxEventCapReached if the cap has already been reached.
+func (r *Repository) InsertEventWithCap(ctx context.Context, ev *Event, maxEvents int) error {
+	headersBytes, err := json.Marshal(ev.Headers)
+	if err != nil {
+		return fmt.Errorf("db: marshal headers: %w", err)
+	}
+	rawBody := ev.RawBody
+	if rawBody == nil {
+		rawBody = []byte{}
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db: begin capped event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Advisory transaction lock serialized by endpoint_id::text prevents READ COMMITTED
+	// concurrent transactions from both observing COUNT(*) < maxEvents and overshooting the cap.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, ev.EndpointID); err != nil {
+		return fmt.Errorf("db: lock sandbox cap: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM events WHERE endpoint_id = $1`, ev.EndpointID).Scan(&count); err != nil {
+		return fmt.Errorf("db: count capped events: %w", err)
+	}
+	if count >= maxEvents {
+		return ErrSandboxEventCapReached
+	}
+
+	const q = `
+		INSERT INTO events (
+			endpoint_id, method, subpath, query_string, headers_json,
+			raw_body, body_size_bytes, content_type, source_ip,
+			hmac_verified, is_redacted, delivery_state, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id, received_at
+	`
+	if err := tx.QueryRow(
+		ctx, q,
+		ev.EndpointID, ev.Method, ev.Subpath, ev.QueryString, headersBytes,
+		rawBody, ev.BodySizeBytes, ev.ContentType, ev.SourceIP,
+		ev.HMACVerified, ev.IsRedacted, ev.DeliveryState, ev.ExpiresAt,
+	).Scan(&ev.ID, &ev.ReceivedAt); err != nil {
+		return fmt.Errorf("db: insert capped event: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("db: commit capped event tx: %w", err)
 	}
 	return nil
 }

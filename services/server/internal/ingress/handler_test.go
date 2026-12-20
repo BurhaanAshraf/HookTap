@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,26 @@ func (s *memoryStore) CountEventsByEndpoint(_ context.Context, endpointID string
 func (s *memoryStore) InsertEvent(_ context.Context, ev *db.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.ID = fmt.Sprintf("evt-%d", len(s.events)+1)
+	ev.ReceivedAt = time.Now().UTC()
+	copied := *ev
+	copied.RawBody = append([]byte(nil), ev.RawBody...)
+	s.events = append(s.events, &copied)
+	return nil
+}
+
+func (s *memoryStore) InsertEventWithCap(_ context.Context, ev *db.Event, maxEvents int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, existing := range s.events {
+		if existing.EndpointID == ev.EndpointID {
+			count++
+		}
+	}
+	if count >= maxEvents {
+		return db.ErrSandboxEventCapReached
+	}
 	ev.ID = fmt.Sprintf("evt-%d", len(s.events)+1)
 	ev.ReceivedAt = time.Now().UTC()
 	copied := *ev
@@ -713,5 +734,57 @@ func TestIngressSandboxMasksSensitiveHeadersBeforeStorageAndSSE(t *testing.T) {
 		if strings.Contains(string(sseJSON), rawSecret) {
 			t.Fatalf("raw sandbox header %q leaked into published SSE summary: %s", rawSecret, string(sseJSON))
 		}
+	}
+}
+
+func TestIngressSandboxAtomicEventCapUnit(t *testing.T) {
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sb := &db.Endpoint{
+		ID:        "ep-sb-cap",
+		Slug:      "sb-cap-unit",
+		Name:      "Sandbox Cap Unit",
+		IsSandbox: true,
+		ExpiresAt: &exp,
+	}
+	store := newMemoryStore(sb)
+	pub := &memoryPublisher{}
+	// Nil limiter so all 150 concurrent requests exercise the atomic cap insert directly.
+	h := NewHandler(store, nil, pub, 2<<20, 7)
+	router := setupRouter(h, "")
+
+	const totalRequests = 150
+	var okCount, capCount, otherCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(totalRequests)
+	for i := 0; i < totalRequests; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/in/sb-cap-unit", strings.NewReader(fmt.Sprintf(`{"n":%d}`, idx)))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusTooManyRequests:
+				capCount.Add(1)
+			default:
+				otherCount.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != SandboxMaxEvents || capCount.Load() != totalRequests-SandboxMaxEvents || otherCount.Load() != 0 {
+		t.Fatalf("got 200=%d 429=%d other=%d, want 200=%d 429=%d other=0",
+			okCount.Load(), capCount.Load(), otherCount.Load(), SandboxMaxEvents, totalRequests-SandboxMaxEvents)
+	}
+	if len(store.events) != SandboxMaxEvents {
+		t.Fatalf("stored events = %d, want exact %d", len(store.events), SandboxMaxEvents)
+	}
+	if len(pub.events) != SandboxMaxEvents {
+		t.Fatalf("published SSE events = %d, want exact %d", len(pub.events), SandboxMaxEvents)
 	}
 }

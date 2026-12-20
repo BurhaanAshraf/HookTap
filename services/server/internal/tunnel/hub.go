@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,7 @@ type HubOptions struct {
 	PongTimeout          time.Duration
 	PresenceTTL          time.Duration
 	WriteTimeout         time.Duration
+	OriginPatterns       []string                // Allowed browser WebSocket Origin patterns (e.g. derived from WEB_ORIGIN)
 	OnConnect            func(endpointID string) // Optional hook (wired to buffer drain in Chunk 4)
 }
 
@@ -156,6 +158,46 @@ func NewHub(store Store, attempts AttemptStore, presence PresenceStore, opts Hub
 	}
 }
 
+// OriginPatternsFromURLs converts configured HTTP origin URLs (such as WEB_ORIGIN)
+// into coder/websocket OriginPatterns preserving scheme + host[:port].
+func OriginPatternsFromURLs(rawOrigins ...string) []string {
+	seen := make(map[string]struct{}, len(rawOrigins))
+	patterns := make([]string, 0, len(rawOrigins))
+	for _, raw := range rawOrigins {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		var pattern string
+		if strings.Contains(trimmed, "://") {
+			u, err := url.Parse(trimmed)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				continue
+			}
+			pattern = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		} else {
+			host := strings.ToLower(strings.TrimRight(trimmed, "/"))
+			if host == "" {
+				continue
+			}
+			pattern = host
+		}
+		if _, dup := seen[pattern]; dup {
+			continue
+		}
+		seen[pattern] = struct{}{}
+		patterns = append(patterns, pattern)
+	}
+	return patterns
+}
+
+func (h *Hub) wsAcceptOptions() *websocket.AcceptOptions {
+	return &websocket.AcceptOptions{
+		InsecureSkipVerify: false,
+		OriginPatterns:     h.opts.OriginPatterns,
+	}
+}
+
 // ServeWS handles GET /ws/tunnel?endpoint=<slug> with Authorization: Bearer <cli_token>.
 func (h *Hub) ServeWS(c *gin.Context) {
 	slug := strings.TrimSpace(c.Query("endpoint"))
@@ -190,9 +232,7 @@ func (h *Hub) ServeWS(c *gin.Context) {
 		return
 	}
 
-	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	conn, err := websocket.Accept(c.Writer, c.Request, h.wsAcceptOptions())
 	if err != nil {
 		return
 	}
@@ -269,9 +309,7 @@ func (h *Hub) rejectAuth(c *gin.Context, wsUpgrade bool, closeCode websocket.Sta
 		c.JSON(httpStatus, gin.H{"error": msg})
 		return
 	}
-	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	conn, err := websocket.Accept(c.Writer, c.Request, h.wsAcceptOptions())
 	if err != nil {
 		return
 	}

@@ -57,8 +57,8 @@ var activeContentMediaTypes = map[string]struct{}{
 // Store defines the persistence operations required by the ingress handler.
 type Store interface {
 	GetEndpointBySlug(ctx context.Context, slug string) (*db.Endpoint, error)
-	CountEventsByEndpoint(ctx context.Context, endpointID string) (int, error)
 	InsertEvent(ctx context.Context, ev *db.Event) error
+	InsertEventWithCap(ctx context.Context, ev *db.Event, maxEvents int) error
 }
 
 // EventPublisher publishes captured event summaries for live SSE subscribers.
@@ -262,14 +262,6 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 				return
 			}
 		}
-
-		count, err := h.store.CountEventsByEndpoint(ctx, ep.ID)
-		if err == nil && count >= SandboxMaxEvents {
-			c.JSON(http.StatusTooManyRequests, gin.H{
-				"error": "sandbox event limit reached (100 events max)",
-			})
-			return
-		}
 	} else if !h.enforceNonSandboxLimits(c, ctx, ep.ID) {
 		return
 	}
@@ -336,7 +328,18 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		ExpiresAt:     expiresAt,
 	}
 
-	if err := h.store.InsertEvent(ctx, ev); err != nil {
+	if ep.IsSandbox {
+		if err := h.store.InsertEventWithCap(ctx, ev, SandboxMaxEvents); err != nil {
+			if errors.Is(err, db.ErrSandboxEventCapReached) {
+				c.JSON(http.StatusTooManyRequests, gin.H{
+					"error": "sandbox event limit reached (100 events max)",
+				})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist event"})
+			return
+		}
+	} else if err := h.store.InsertEvent(ctx, ev); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist event"})
 		return
 	}

@@ -83,6 +83,7 @@ func main() {
 	tunnelHub := tunnel.NewHub(repo, repo, presenceStore, tunnel.HubOptions{
 		ForwardTimeout: time.Duration(cfg.ForwardTimeoutMS) * time.Millisecond,
 		MaxBodyBytes:   cfg.MaxBodyBytes,
+		OriginPatterns: tunnel.OriginPatternsFromURLs(cfg.WebOrigin),
 		OnConnect: func(endpointID string) {
 			if drainer != nil {
 				drainer.Trigger(endpointID)

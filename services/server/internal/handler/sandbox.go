@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,7 +12,7 @@ import (
 
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
-	"github.com/hooktap/hooktap/services/server/internal/ingress"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 )
 
 const (
@@ -19,15 +20,20 @@ const (
 	sandboxTTL                = 24 * time.Hour
 )
 
+// SandboxStore defines persistence required for creating Quick Capture sandbox endpoints.
+type SandboxStore interface {
+	CreateSandboxEndpoint(ctx context.Context, slug, name string, expiresAt time.Time) (*db.Endpoint, error)
+}
+
 // SandboxHandler manages anonymous Quick Capture sandbox creation.
 type SandboxHandler struct {
-	repo           *db.Repository
-	limiter        ingress.RateLimiter
+	repo           SandboxStore
+	limiter        ratelimit.RateLimiter
 	ingressBaseURL string
 }
 
 // NewSandboxHandler creates a SandboxHandler.
-func NewSandboxHandler(repo *db.Repository, limiter ingress.RateLimiter, ingressBaseURL string) *SandboxHandler {
+func NewSandboxHandler(repo SandboxStore, limiter ratelimit.RateLimiter, ingressBaseURL string) *SandboxHandler {
 	return &SandboxHandler{
 		repo:           repo,
 		limiter:        limiter,
@@ -39,17 +45,22 @@ func NewSandboxHandler(repo *db.Repository, limiter ingress.RateLimiter, ingress
 func (h *SandboxHandler) Create(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	if h.limiter != nil {
-		rlKey := fmt.Sprintf("rl:sandbox:create:%s", c.ClientIP())
-		allowed, retryAfter, err := h.limiter.Allow(ctx, rlKey, sandboxCreateLimitPerHour, time.Hour)
-		if err == nil && !allowed {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-			c.JSON(http.StatusTooManyRequests, gin.H{
-				"error":       "sandbox creation rate limit exceeded (10/hr per IP)",
+	rlKey := fmt.Sprintf("rl:sandbox:create:%s", c.ClientIP())
+	allowed, retryAfter, rlErr := ratelimit.AllowOrDeny(ctx, h.limiter, rlKey, sandboxCreateLimitPerHour, time.Hour, true)
+	if !allowed {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if rlErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":       "rate limit service unavailable",
 				"retry_after": retryAfter,
 			})
 			return
 		}
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":       "sandbox creation rate limit exceeded (10/hr per IP)",
+			"retry_after": retryAfter,
+		})
+		return
 	}
 
 	randSuffix, err := crypto.RandomTokenHex(6)

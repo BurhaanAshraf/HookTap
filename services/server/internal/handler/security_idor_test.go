@@ -266,6 +266,25 @@ func (s *fullMemStore) InsertEvent(_ context.Context, ev *db.Event) error {
 	s.events[ev.ID] = &cp
 	return nil
 }
+func (s *fullMemStore) InsertEventWithCap(_ context.Context, ev *db.Event, maxEvents int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, existing := range s.events {
+		if existing.EndpointID == ev.EndpointID {
+			count++
+		}
+	}
+	if count >= maxEvents {
+		return db.ErrSandboxEventCapReached
+	}
+	ev.ID = fmt.Sprintf("ev-%d", len(s.events)+1)
+	ev.ReceivedAt = time.Now().UTC()
+	cp := *ev
+	cp.RawBody = append([]byte(nil), ev.RawBody...)
+	s.events[ev.ID] = &cp
+	return nil
+}
 func (s *fullMemStore) ListEvents(_ context.Context, f db.EventFilter) ([]db.EventSummary, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
