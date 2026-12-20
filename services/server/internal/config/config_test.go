@@ -236,3 +236,54 @@ func TestIngressPublicDomainAndOAuthCallbackDecoupling(t *testing.T) {
 		}
 	})
 }
+
+func TestIngressRateLimitAndDailyCapConfig(t *testing.T) {
+	t.Run("uses_safe_defaults_when_unset", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN", "")
+		t.Setenv("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", "")
+		t.Setenv("MAX_EVENTS_PER_ENDPOINT_PER_DAY", "")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.IngressRateLimitPerEndpointPerMin != 600 {
+			t.Fatalf("IngressRateLimitPerEndpointPerMin = %d, want 600", cfg.IngressRateLimitPerEndpointPerMin)
+		}
+		if cfg.IngressRateLimitPerIPPerMin != 120 {
+			t.Fatalf("IngressRateLimitPerIPPerMin = %d, want 120", cfg.IngressRateLimitPerIPPerMin)
+		}
+		if cfg.MaxEventsPerEndpointPerDay != 10000 {
+			t.Fatalf("MaxEventsPerEndpointPerDay = %d, want 10000", cfg.MaxEventsPerEndpointPerDay)
+		}
+	})
+
+	t.Run("parses_custom_positive_values_and_falls_back_on_non_positive", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN", "300")
+		t.Setenv("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", "60")
+		t.Setenv("MAX_EVENTS_PER_ENDPOINT_PER_DAY", "5000")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.IngressRateLimitPerEndpointPerMin != 300 || cfg.IngressRateLimitPerIPPerMin != 60 || cfg.MaxEventsPerEndpointPerDay != 5000 {
+			t.Fatalf("unexpected custom limits: ep=%d ip=%d daily=%d",
+				cfg.IngressRateLimitPerEndpointPerMin, cfg.IngressRateLimitPerIPPerMin, cfg.MaxEventsPerEndpointPerDay)
+		}
+
+		t.Setenv("INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN", "0")
+		t.Setenv("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", "-5")
+		t.Setenv("MAX_EVENTS_PER_ENDPOINT_PER_DAY", "not-a-number")
+		cfgFallback, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfgFallback.IngressRateLimitPerEndpointPerMin != 600 || cfgFallback.IngressRateLimitPerIPPerMin != 120 || cfgFallback.MaxEventsPerEndpointPerDay != 10000 {
+			t.Fatalf("expected fallback defaults on invalid/non-positive values, got ep=%d ip=%d daily=%d",
+				cfgFallback.IngressRateLimitPerEndpointPerMin, cfgFallback.IngressRateLimitPerIPPerMin, cfgFallback.MaxEventsPerEndpointPerDay)
+		}
+	})
+}

@@ -23,6 +23,9 @@
 | :--- | :--- | :--- | :--- |
 | `rl:sandbox:create:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1h` (`3600s`) | Rate-limit `POST /api/v1/sandbox` (`10/hr/IP`); self-heals missing TTL. |
 | `rl:sandbox:ingress:{endpoint_id}:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit sandbox ingress (`30 req/min/IP`), returns `429` + `Retry-After`. |
+| `rl:ingress:ip:{endpoint_id}:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit non-sandbox ingress per IP (`INGRESS_RATE_LIMIT_PER_IP_PER_MIN`, default `120/min`); checked before body read & DB write. |
+| `rl:ingress:ep:{endpoint_id}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit non-sandbox ingress per endpoint (`INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN`, default `600/min`); checked before body read & DB write. |
+| `rl:ingress:daily:{endpoint_id}:{YYYY-MM-DD}` | Counter (Lua `INCR`+`EXPIRE`) | `48h` (`172800s`) | Daily UTC storage cap per non-sandbox endpoint (`MAX_EVENTS_PER_ENDPOINT_PER_DAY`, default `10000/day`); self-healing TTL via shared `internal/ratelimit` Lua script. |
 | `rl:jobs:{endpoint_id}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Rate-limit Chunk 6 job submissions (`30 req/min/endpoint`). |
 | `sse:endpoint:{endpoint_id}` | Pub/Sub Channel | N/A | Live `EventSummary` JSON frames fanned out to `GET /api/v1/endpoints/:id/stream` (canonical `ep.ID`). |
 | `tunnel:online:{endpoint_id}` | String (`<instanceID>:<connID>`) | `45s` (refreshed on pong) | Monotonic Lua `SetOnline` (`tonumber(connID)` on same instance, overwrite across instances) & Lua compare-and-delete `SetOffline`. |

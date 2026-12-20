@@ -38,10 +38,13 @@ type Config struct {
 	GitHubCallbackURL  string
 	DevLoginBypass     bool
 
-	MaxBodyBytes       int64
-	ForwardTimeoutMS   int
-	BufferMaxEvents    int
-	EventRetentionDays int
+	MaxBodyBytes                      int64
+	ForwardTimeoutMS                  int
+	BufferMaxEvents                   int
+	EventRetentionDays                int
+	IngressRateLimitPerEndpointPerMin int
+	IngressRateLimitPerIPPerMin       int
+	MaxEventsPerEndpointPerDay        int
 
 	Dispatcher             string
 	SchedulerAPIURL        string
@@ -100,31 +103,34 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		AppEnv:                 appEnv,
-		ServerPort:             getEnv("SERVER_PORT", "8080"),
-		WebOrigin:              webOrigin,
-		IngressBaseURL:         ingressBaseURL,
-		IngressPublicDomain:    ingressPublicDomain,
-		WildcardIngressDomain:  os.Getenv("WILDCARD_INGRESS_DOMAIN"),
-		TrustedProxies:         parseCSVEnv("TRUSTED_PROXIES"),
-		DatabaseURL:            getEnv("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable"),
-		RedisURL:               getEnv("REDIS_URL", "redis://redis:6379/0"),
-		MigrationsDir:          getEnv("MIGRATIONS_DIR", "migrations"),
-		EncryptionKey:          encKey,
-		SessionSecret:          getEnv("SESSION_SECRET", defaultDevSessionSecret),
-		GitHubClientID:         os.Getenv("GITHUB_CLIENT_ID"),
-		GitHubClientSecret:     os.Getenv("GITHUB_CLIENT_SECRET"),
-		GitHubCallbackURL:      githubCallbackURL,
-		DevLoginBypass:         appEnv == "test" && os.Getenv("DEV_LOGIN_BYPASS") == "true",
-		MaxBodyBytes:           getEnvInt64("MAX_BODY_BYTES", 2097152),
-		ForwardTimeoutMS:       getEnvInt("FORWARD_TIMEOUT_MS", 25000),
-		BufferMaxEvents:        getEnvInt("BUFFER_MAX_EVENTS", 500),
-		EventRetentionDays:     getEnvInt("EVENT_RETENTION_DAYS", 7),
-		Dispatcher:             strings.ToLower(strings.TrimSpace(getEnv("DISPATCHER", "redis"))),
-		SchedulerAPIURL:        os.Getenv("SCHEDULER_API_URL"),
-		SchedulerAPIKey:        os.Getenv("SCHEDULER_API_KEY"),
-		SchedulerWebhookSecret: getEnv("SCHEDULER_WEBHOOK_SECRET", defaultDevWebhookSecret),
-		ServerPublicURL:        getEnv("SERVER_PUBLIC_URL", "http://server:8080"),
+		AppEnv:                            appEnv,
+		ServerPort:                        getEnv("SERVER_PORT", "8080"),
+		WebOrigin:                         webOrigin,
+		IngressBaseURL:                    ingressBaseURL,
+		IngressPublicDomain:               ingressPublicDomain,
+		WildcardIngressDomain:             os.Getenv("WILDCARD_INGRESS_DOMAIN"),
+		TrustedProxies:                    parseCSVEnv("TRUSTED_PROXIES"),
+		DatabaseURL:                       getEnv("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable"),
+		RedisURL:                          getEnv("REDIS_URL", "redis://redis:6379/0"),
+		MigrationsDir:                     getEnv("MIGRATIONS_DIR", "migrations"),
+		EncryptionKey:                     encKey,
+		SessionSecret:                     getEnv("SESSION_SECRET", defaultDevSessionSecret),
+		GitHubClientID:                    os.Getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret:                os.Getenv("GITHUB_CLIENT_SECRET"),
+		GitHubCallbackURL:                 githubCallbackURL,
+		DevLoginBypass:                    appEnv == "test" && os.Getenv("DEV_LOGIN_BYPASS") == "true",
+		MaxBodyBytes:                      getEnvInt64("MAX_BODY_BYTES", 2097152),
+		ForwardTimeoutMS:                  getEnvInt("FORWARD_TIMEOUT_MS", 25000),
+		BufferMaxEvents:                   getEnvInt("BUFFER_MAX_EVENTS", 500),
+		EventRetentionDays:                getEnvInt("EVENT_RETENTION_DAYS", 7),
+		IngressRateLimitPerEndpointPerMin: getEnvPositiveInt("INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN", 600),
+		IngressRateLimitPerIPPerMin:       getEnvPositiveInt("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", 120),
+		MaxEventsPerEndpointPerDay:        getEnvPositiveInt("MAX_EVENTS_PER_ENDPOINT_PER_DAY", 10000),
+		Dispatcher:                        strings.ToLower(strings.TrimSpace(getEnv("DISPATCHER", "redis"))),
+		SchedulerAPIURL:                   os.Getenv("SCHEDULER_API_URL"),
+		SchedulerAPIKey:                   os.Getenv("SCHEDULER_API_KEY"),
+		SchedulerWebhookSecret:            getEnv("SCHEDULER_WEBHOOK_SECRET", defaultDevWebhookSecret),
+		ServerPublicURL:                   getEnv("SERVER_PUBLIC_URL", "http://server:8080"),
 	}
 
 	if cfg.Dispatcher != "redis" && cfg.Dispatcher != "scheduler" {
@@ -215,6 +221,14 @@ func getEnvInt(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func getEnvPositiveInt(key string, fallback int) int {
+	n := getEnvInt(key, fallback)
+	if n <= 0 {
 		return fallback
 	}
 	return n

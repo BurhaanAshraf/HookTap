@@ -22,6 +22,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/handler"
 	"github.com/hooktap/hooktap/services/server/internal/ingress"
 	"github.com/hooktap/hooktap/services/server/internal/jobs"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
@@ -70,7 +71,7 @@ func main() {
 	}
 
 	repo := db.NewRepository(pool)
-	rateLimiter := ingress.NewRedisRateLimiter(rdb)
+	rateLimiter := ratelimit.NewRedisRateLimiter(rdb)
 	publisher := ingress.NewRedisEventPublisher(rdb)
 	ghClient := auth.NewHTTPGitHubClient(cfg.GitHubClientID, cfg.GitHubClientSecret)
 
@@ -102,7 +103,8 @@ func main() {
 		WithTunnelForwarder(tunnelHub, repo).
 		WithOfflineBuffer(bufferStore).
 		WithCipher(cipher).
-		WithIngressHostGuard(cfg.IngressPublicDomain, cfg.WildcardIngressDomain)
+		WithIngressHostGuard(cfg.IngressPublicDomain, cfg.WildcardIngressDomain).
+		WithIngressLimits(cfg.IngressRateLimitPerEndpointPerMin, cfg.IngressRateLimitPerIPPerMin, cfg.MaxEventsPerEndpointPerDay)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 	htmac "github.com/hooktap/hooktap/services/server/internal/hmac"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 	"github.com/hooktap/hooktap/services/server/internal/redaction"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
@@ -29,6 +31,11 @@ const (
 	SandboxMaxBodyBytes    int64 = 100 * 1024 // 100 KB
 	SandboxMaxEvents             = 100
 	SandboxRateLimitPerMin       = 30
+
+	DefaultIngressRateLimitPerEndpointPerMin = 600
+	DefaultIngressRateLimitPerIPPerMin       = 120
+	DefaultMaxEventsPerEndpointPerDay        = 10000
+	IngressDailyCapTTL                       = 48 * time.Hour
 
 	ingressSandboxCSP    = "sandbox; default-src 'none'"
 	neutralizedMediaType = "text/plain; charset=utf-8"
@@ -83,17 +90,21 @@ func (p *RedisEventPublisher) PublishEvent(ctx context.Context, endpointID strin
 
 // Handler processes incoming webhook traffic at /in/:slug and optional wildcard subdomains.
 type Handler struct {
-	store                 Store
-	limiter               RateLimiter
-	publisher             EventPublisher
-	forwarder             TunnelForwarder
-	stateUpdater          DeliveryStateUpdater
-	buffer                tunnel.BufferStore
-	cipher                *crypto.Cipher
-	maxBodyBytes          int64
-	eventRetentionDays    int
-	ingressPublicDomain   string
-	wildcardIngressDomain string
+	store                      Store
+	limiter                    RateLimiter
+	publisher                  EventPublisher
+	forwarder                  TunnelForwarder
+	stateUpdater               DeliveryStateUpdater
+	buffer                     tunnel.BufferStore
+	cipher                     *crypto.Cipher
+	maxBodyBytes               int64
+	eventRetentionDays         int
+	ingressPublicDomain        string
+	wildcardIngressDomain      string
+	rateLimitPerEndpointPerMin int
+	rateLimitPerIPPerMin       int
+	maxEventsPerEndpointPerDay int
+	now                        func() time.Time
 }
 
 // NewHandler creates an ingress Handler.
@@ -105,11 +116,15 @@ func NewHandler(store Store, limiter RateLimiter, publisher EventPublisher, maxB
 		eventRetentionDays = 7
 	}
 	return &Handler{
-		store:              store,
-		limiter:            limiter,
-		publisher:          publisher,
-		maxBodyBytes:       maxBodyBytes,
-		eventRetentionDays: eventRetentionDays,
+		store:                      store,
+		limiter:                    limiter,
+		publisher:                  publisher,
+		maxBodyBytes:               maxBodyBytes,
+		eventRetentionDays:         eventRetentionDays,
+		rateLimitPerEndpointPerMin: DefaultIngressRateLimitPerEndpointPerMin,
+		rateLimitPerIPPerMin:       DefaultIngressRateLimitPerIPPerMin,
+		maxEventsPerEndpointPerDay: DefaultMaxEventsPerEndpointPerDay,
+		now:                        time.Now,
 	}
 }
 
@@ -137,6 +152,29 @@ func (h *Handler) WithCipher(cipher *crypto.Cipher) *Handler {
 func (h *Handler) WithIngressHostGuard(publicDomain, wildcardDomain string) *Handler {
 	h.ingressPublicDomain = normalizeHostConfig(publicDomain)
 	h.wildcardIngressDomain = normalizeHostConfig(wildcardDomain)
+	return h
+}
+
+// WithIngressLimits configures per-endpoint/min, per-IP/min, and daily UTC event caps
+// for non-sandbox endpoints. Non-positive values keep the safe defaults.
+func (h *Handler) WithIngressLimits(perEndpointPerMin, perIPPerMin, maxEventsPerDay int) *Handler {
+	if perEndpointPerMin > 0 {
+		h.rateLimitPerEndpointPerMin = perEndpointPerMin
+	}
+	if perIPPerMin > 0 {
+		h.rateLimitPerIPPerMin = perIPPerMin
+	}
+	if maxEventsPerDay > 0 {
+		h.maxEventsPerEndpointPerDay = maxEventsPerDay
+	}
+	return h
+}
+
+// WithClock overrides the clock used for daily UTC bucket keys and Retry-After calculation.
+func (h *Handler) WithClock(fn func() time.Time) *Handler {
+	if fn != nil {
+		h.now = fn
+	}
 	return h
 }
 
@@ -195,12 +233,12 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 		return
 	}
 
-	// Enforce sandbox rate limit (30 req/min per IP) and max stored events (100).
+	// Enforce ingress rate limits and caps BEFORE reading c.Request.Body or writing to Postgres.
 	if ep.IsSandbox {
 		if h.limiter != nil {
 			rlKey := fmt.Sprintf("rl:sandbox:ingress:%s:%s", ep.ID, c.ClientIP())
-			allowed, retryAfter, err := h.limiter.Allow(ctx, rlKey, SandboxRateLimitPerMin, time.Minute)
-			if err == nil && !allowed {
+			allowed, retryAfter, _ := ratelimit.AllowOrDeny(ctx, h.limiter, rlKey, SandboxRateLimitPerMin, time.Minute, false)
+			if !allowed {
 				c.Header("Retry-After", strconv.Itoa(retryAfter))
 				c.JSON(http.StatusTooManyRequests, gin.H{
 					"error":       "sandbox rate limit exceeded (30 req/min)",
@@ -217,6 +255,8 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 			})
 			return
 		}
+	} else if !h.enforceNonSandboxLimits(c, ctx, ep.ID) {
+		return
 	}
 
 	// Enforce body size limit via io.LimitReader before buffering/persisting.
@@ -365,6 +405,63 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	if len(res.Body) > 0 && c.Request.Method != http.MethodHead && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {
 		_, _ = c.Writer.Write(res.Body)
 	}
+}
+
+func (h *Handler) enforceNonSandboxLimits(c *gin.Context, ctx context.Context, endpointID string) bool {
+	if h.limiter == nil {
+		return true
+	}
+
+	// 1. Per-IP per-minute limit checked first so a single abusive IP cannot exhaust
+	//    the endpoint's shared minute quota or daily storage cap for legitimate senders.
+	ipKey := fmt.Sprintf("rl:ingress:ip:%s:%s", endpointID, c.ClientIP())
+	allowed, retryAfter, _ := ratelimit.AllowOrDeny(ctx, h.limiter, ipKey, h.rateLimitPerIPPerMin, time.Minute, false)
+	if !allowed {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":       fmt.Sprintf("endpoint per-IP rate limit exceeded (%d req/min)", h.rateLimitPerIPPerMin),
+			"retry_after": retryAfter,
+		})
+		return false
+	}
+
+	// 2. Per-endpoint per-minute limit.
+	epKey := fmt.Sprintf("rl:ingress:ep:%s", endpointID)
+	allowed, retryAfter, _ = ratelimit.AllowOrDeny(ctx, h.limiter, epKey, h.rateLimitPerEndpointPerMin, time.Minute, false)
+	if !allowed {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":       fmt.Sprintf("endpoint rate limit exceeded (%d req/min)", h.rateLimitPerEndpointPerMin),
+			"retry_after": retryAfter,
+		})
+		return false
+	}
+
+	// 3. Per-endpoint daily UTC event storage cap using the same atomic Lua INCR + self-healing EXPIRE (48h TTL).
+	nowUTC := h.now().UTC()
+	dailyKey := fmt.Sprintf("rl:ingress:daily:%s:%s", endpointID, nowUTC.Format("2006-01-02"))
+	allowed, _, _ = ratelimit.AllowOrDeny(ctx, h.limiter, dailyKey, h.maxEventsPerEndpointPerDay, IngressDailyCapTTL, false)
+	if !allowed {
+		dailyRetryAfter := secondsUntilNextUTCMidnight(nowUTC)
+		c.Header("Retry-After", strconv.Itoa(dailyRetryAfter))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":       fmt.Sprintf("endpoint daily event cap exceeded (%d events/day)", h.maxEventsPerEndpointPerDay),
+			"retry_after": dailyRetryAfter,
+		})
+		return false
+	}
+
+	return true
+}
+
+func secondsUntilNextUTCMidnight(now time.Time) int {
+	utc := now.UTC()
+	nextMidnight := time.Date(utc.Year(), utc.Month(), utc.Day()+1, 0, 0, 0, 0, time.UTC)
+	sec := int(math.Ceil(nextMidnight.Sub(utc).Seconds()))
+	if sec < 1 {
+		return 1
+	}
+	return sec
 }
 
 func applyIngressSafetyHeaders(h http.Header) {
