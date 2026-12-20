@@ -135,6 +135,19 @@ func (s *fullMemStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, u
 	}
 	return db.ErrDeviceCodeInvalidOrExpired
 }
+func (s *fullMemStore) DenyDeviceCode(_ context.Context, userCode, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, dc := range s.deviceCodes {
+		if dc.userCode == userCode && dc.status == "pending" && time.Now().Before(dc.exp) {
+			dc.status = "denied"
+			dc.userID = userID
+			dc.encToken = nil
+			return nil
+		}
+	}
+	return db.ErrDeviceCodeInvalidOrExpired
+}
 func (s *fullMemStore) ConsumeDeviceCode(_ context.Context, hash []byte) ([]byte, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

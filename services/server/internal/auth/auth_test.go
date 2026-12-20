@@ -32,6 +32,7 @@ type memSession struct {
 
 type memCLIToken struct {
 	userID    string
+	name      string
 	revokedAt *time.Time
 }
 
@@ -160,7 +161,7 @@ func (s *memStore) CreateDeviceCode(_ context.Context, deviceCodeHash []byte, us
 	return nil
 }
 
-func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userID, _, _ string, tokenHash, issuedTokenEnc []byte) error {
+func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userID, tokenName, _ string, tokenHash, issuedTokenEnc []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	norm := strings.ToUpper(strings.TrimSpace(userCode))
@@ -169,7 +170,22 @@ func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userI
 			dc.status = "approved"
 			dc.userID = userID
 			dc.issuedTokenEnc = append([]byte(nil), issuedTokenEnc...)
-			s.cliTokens[string(tokenHash)] = &memCLIToken{userID: userID}
+			s.cliTokens[string(tokenHash)] = &memCLIToken{userID: userID, name: tokenName}
+			return nil
+		}
+	}
+	return db.ErrDeviceCodeInvalidOrExpired
+}
+
+func (s *memStore) DenyDeviceCode(_ context.Context, userCode, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	norm := strings.ToUpper(strings.TrimSpace(userCode))
+	for _, dc := range s.deviceCodes {
+		if dc.userCode == norm && dc.status == "pending" && time.Now().UTC().Before(dc.expiresAt) {
+			dc.status = "denied"
+			dc.userID = userID
+			dc.issuedTokenEnc = nil
 			return nil
 		}
 	}
@@ -378,6 +394,7 @@ func newTestServer(t *testing.T, appEnv string, devBypass bool, gh *mockGitHubCl
 			authGroup.GET("/me", authHandler.RequireAuth(), authHandler.Me)
 			authGroup.POST("/device/start", authHandler.DeviceStart)
 			authGroup.POST("/device/approve", authHandler.RequireSession(), authHandler.DeviceApprove)
+			authGroup.POST("/device/deny", authHandler.RequireSession(), authHandler.DeviceDeny)
 			authGroup.POST("/device/poll", authHandler.DevicePoll)
 			if appEnv == "test" && devBypass {
 				authGroup.POST("/dev-login", authHandler.DevLogin)

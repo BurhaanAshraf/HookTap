@@ -213,6 +213,28 @@ func (r *Repository) ApproveDeviceCodeWithToken(
 	return nil
 }
 
+// DenyDeviceCode atomically marks a pending, unexpired device code as denied so polling returns access_denied.
+func (r *Repository) DenyDeviceCode(ctx context.Context, userCode, userID string) error {
+	normalized := strings.ToUpper(strings.TrimSpace(userCode))
+	const q = `
+		UPDATE device_codes
+		SET status = 'denied',
+		    user_id = $1,
+		    issued_token_enc = NULL
+		WHERE user_code = $2
+		  AND status = 'pending'
+		  AND expires_at > now()
+	`
+	tag, err := r.pool.Exec(ctx, q, userID, normalized)
+	if err != nil {
+		return fmt.Errorf("db: deny device code: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrDeviceCodeInvalidOrExpired
+	}
+	return nil
+}
+
 // ConsumeDeviceCode atomically consumes an approved, unexpired device code, returning the encrypted token
 // and user handle while wiping issued_token_enc and marking status='consumed'.
 func (r *Repository) ConsumeDeviceCode(ctx context.Context, deviceCodeHash []byte) ([]byte, string, error) {

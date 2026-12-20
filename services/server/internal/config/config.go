@@ -48,6 +48,12 @@ type Config struct {
 	MaxEventsPerEndpointPerDay        int
 	StripeTimestampToleranceSec       int
 
+	DeviceStartRateLimitPerHr    int
+	DevicePollRateLimitPerMin    int
+	DeviceApproveRateLimitPerMin int
+	DeviceApproveMaxFailures     int
+	DeviceApproveLockoutSec      int
+
 	Dispatcher             string
 	SchedulerAPIURL        string
 	SchedulerAPIKey        string
@@ -136,6 +142,11 @@ func Load() (*Config, error) {
 		IngressRateLimitPerIPPerMin:       getEnvPositiveInt("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", 120),
 		MaxEventsPerEndpointPerDay:        getEnvPositiveInt("MAX_EVENTS_PER_ENDPOINT_PER_DAY", 10000),
 		StripeTimestampToleranceSec:       getEnvNonNegativeInt("STRIPE_TIMESTAMP_TOLERANCE_SEC", 300),
+		DeviceStartRateLimitPerHr:         getEnvPositiveInt("DEVICE_START_RATE_LIMIT_PER_HR", 20),
+		DevicePollRateLimitPerMin:         getEnvPositiveInt("DEVICE_POLL_RATE_LIMIT_PER_MIN", 60),
+		DeviceApproveRateLimitPerMin:      getEnvPositiveInt("DEVICE_APPROVE_RATE_LIMIT_PER_MIN", 10),
+		DeviceApproveMaxFailures:          getEnvPositiveInt("DEVICE_APPROVE_MAX_FAILURES", 5),
+		DeviceApproveLockoutSec:           getEnvPositiveInt("DEVICE_APPROVE_LOCKOUT_SEC", 300),
 		Dispatcher:                        strings.ToLower(strings.TrimSpace(getEnv("DISPATCHER", "redis"))),
 		SchedulerAPIURL:                   os.Getenv("SCHEDULER_API_URL"),
 		SchedulerAPIKey:                   os.Getenv("SCHEDULER_API_KEY"),

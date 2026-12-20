@@ -179,3 +179,58 @@ func TestAllowOrDeny(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+type stubPeekableLimiter struct {
+	allowFn func(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error)
+	checkFn func(ctx context.Context, key string, limit int) (bool, int, error)
+}
+
+func (s *stubPeekableLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error) {
+	return s.allowFn(ctx, key, limit, window)
+}
+
+func (s *stubPeekableLimiter) Check(ctx context.Context, key string, limit int) (bool, int, error) {
+	return s.checkFn(ctx, key, limit)
+}
+
+func TestCheckOrDeny(t *testing.T) {
+	ctx := context.Background()
+
+	// Non-peekable limiter allows gracefully.
+	plain := &stubLimiter{fn: func(context.Context, string, int, time.Duration) (bool, int, error) {
+		return false, 60, nil
+	}}
+	if allowed, retry, err := CheckOrDeny(ctx, plain, "rl:lock", 5, 5*time.Minute, true); !allowed || retry != 0 || err != nil {
+		t.Fatalf("non-peekable limiter: got allowed=%v retry=%d err=%v, want true/0/nil", allowed, retry, err)
+	}
+
+	// Peekable limiter under limit vs locked out.
+	locked := &stubPeekableLimiter{
+		checkFn: func(_ context.Context, _ string, _ int) (bool, int, error) {
+			return false, 120, nil
+		},
+	}
+	if allowed, retry, err := CheckOrDeny(ctx, locked, "rl:lock", 5, 5*time.Minute, true); allowed || retry != 120 || err != nil {
+		t.Fatalf("locked out: got allowed=%v retry=%d err=%v, want false/120/nil", allowed, retry, err)
+	}
+
+	// Peekable limiter backend error -> fail-closed denies with bounded Retry-After.
+	origOut := log.Writer()
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		ResetErrorLogThrottle()
+	})
+	ResetErrorLogThrottle()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+
+	errLim := &stubPeekableLimiter{
+		checkFn: func(_ context.Context, _ string, _ int) (bool, int, error) {
+			return false, 0, errors.New("redis down")
+		},
+	}
+	allowed, retry, err := CheckOrDeny(ctx, errLim, "rl:lock", 5, 5*time.Minute, true)
+	if allowed || err == nil || retry < 1 || retry > maxFailClosedRetryAfterS {
+		t.Fatalf("fail-closed check error: got allowed=%v retry=%d err=%v", allowed, retry, err)
+	}
+}

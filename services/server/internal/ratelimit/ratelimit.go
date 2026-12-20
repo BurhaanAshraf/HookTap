@@ -20,6 +20,24 @@ type RateLimiter interface {
 	Allow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfterSec int, err error)
 }
 
+// PeekableLimiter is an optional extension of RateLimiter that checks whether a key
+// has already reached or exceeded limit without incrementing it (used for failure lockouts).
+type PeekableLimiter interface {
+	RateLimiter
+	Check(ctx context.Context, key string, limit int) (allowed bool, retryAfterSec int, err error)
+}
+
+// checkScript reads the current counter and remaining TTL without mutating the key.
+var checkScript = redis.NewScript(`
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+	return {0, 0}
+end
+local count = tonumber(raw) or 0
+local ttl = redis.call("TTL", KEYS[1])
+return {count, ttl}
+`)
+
 // allowScript atomically increments the rate-limit key and ensures/repairs its TTL
 // so a crash or Redis restart between INCR and EXPIRE can never leave a permanent
 // no-TTL counter or permanently lock out a client.
@@ -64,6 +82,28 @@ func (r *RedisRateLimiter) Allow(ctx context.Context, key string, limit int, win
 		return true, 0, nil
 	}
 
+	retryAfter := int(ttl)
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	return false, retryAfter, nil
+}
+
+// Check reports whether key's current counter is strictly below limit without mutating it.
+func (r *RedisRateLimiter) Check(ctx context.Context, key string, limit int) (bool, int, error) {
+	vals, err := checkScript.Run(ctx, r.rdb, []string{key}).Int64Slice()
+	if err != nil {
+		return false, 0, fmt.Errorf("ratelimit: check %s: %w", key, err)
+	}
+	if len(vals) < 2 {
+		return false, 0, fmt.Errorf("ratelimit: unexpected lua check result for %s", key)
+	}
+	count := vals[0]
+	ttl := vals[1]
+
+	if int(count) < limit {
+		return true, 0, nil
+	}
 	retryAfter := int(ttl)
 	if retryAfter < 1 {
 		retryAfter = 1
@@ -140,6 +180,50 @@ func AllowOrDeny(
 	failClosed bool,
 ) (allowed bool, retryAfterSec int, err error) {
 	return allowOrDenyWithThrottle(ctx, limiter, key, limit, window, failClosed, defaultErrLogThrottle)
+}
+
+// CheckOrDeny checks whether key is below limit without incrementing it (when limiter implements
+// PeekableLimiter), enforcing failClosed vs. failOpen on backend errors identically to AllowOrDeny.
+func CheckOrDeny(
+	ctx context.Context,
+	limiter RateLimiter,
+	key string,
+	limit int,
+	window time.Duration,
+	failClosed bool,
+) (allowed bool, retryAfterSec int, err error) {
+	return checkOrDenyWithThrottle(ctx, limiter, key, limit, window, failClosed, defaultErrLogThrottle)
+}
+
+func checkOrDenyWithThrottle(
+	ctx context.Context,
+	limiter RateLimiter,
+	key string,
+	limit int,
+	window time.Duration,
+	failClosed bool,
+	throttle *errorLogThrottle,
+) (bool, int, error) {
+	if limiter == nil || limit <= 0 {
+		return true, 0, nil
+	}
+	peek, ok := limiter.(PeekableLimiter)
+	if !ok {
+		return true, 0, nil
+	}
+	allowed, retryAfter, err := peek.Check(ctx, key, limit)
+	if err != nil {
+		if failClosed {
+			throttle.log("fail-closed", key, err)
+			return false, failClosedRetryAfter(window), err
+		}
+		throttle.log("fail-open", key, err)
+		return true, 0, err
+	}
+	if !allowed && retryAfter < 1 {
+		retryAfter = 1
+	}
+	return allowed, retryAfter, nil
 }
 
 func allowOrDenyWithThrottle(

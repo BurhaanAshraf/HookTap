@@ -74,7 +74,9 @@ type stubAuthStore struct{}
 func (s *stubAuthStore) UpsertUserByGitHub(context.Context, int64, string, string) (*db.User, error) {
 	return nil, nil
 }
-func (s *stubAuthStore) GetUserByID(context.Context, string) (*db.User, error)          { return nil, db.ErrNotFound }
+func (s *stubAuthStore) GetUserByID(context.Context, string) (*db.User, error) {
+	return nil, db.ErrNotFound
+}
 func (s *stubAuthStore) CreateSession(context.Context, []byte, string, time.Time) error { return nil }
 func (s *stubAuthStore) GetUserBySessionHash(context.Context, []byte) (*db.User, error) {
 	return nil, db.ErrNotFound
@@ -87,6 +89,9 @@ func (s *stubAuthStore) CreateDeviceCode(context.Context, []byte, string, time.T
 	return nil
 }
 func (s *stubAuthStore) ApproveDeviceCodeWithToken(context.Context, string, string, string, string, []byte, []byte) error {
+	return nil
+}
+func (s *stubAuthStore) DenyDeviceCode(context.Context, string, string) error {
 	return nil
 }
 func (s *stubAuthStore) ConsumeDeviceCode(context.Context, []byte) ([]byte, string, error) {
