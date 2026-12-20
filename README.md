@@ -40,11 +40,11 @@ rm -rf ~/.config/hooktap
 
 - **Multiplexed WebSocket Tunneling:** Streams concurrent webhook requests over a single CLI WebSocket (`/ws/tunnel?endpoint=<slug>`) to `localhost` without head-of-line blocking, preserving exact raw request/response bytes (`DisableCompression: true`, no redirect following).
 - **Zero-Loss Offline Buffering & Auto-Drain:** When your CLI is disconnected, non-sandbox endpoints persist events (`202` or `503`), queue up to `500` event IDs in Redis, and automatically drain them on reconnect with bounded concurrency and pacing.
-- **Raw-Byte HMAC Verification & Edit/Re-Sign:** Constant-time HMAC-SHA256 verification and server-side re-signing for **GitHub**, **Stripe** (multi-`v1`, fresh timestamp), **Razorpay**, and **Generic** custom headers using AES-256-GCM encrypted secrets.
+- **Raw-Byte HMAC Verification, Opt-in Enforcement & Edit/Re-Sign:** Constant-time HMAC-SHA256 verification and server-side re-signing for **GitHub**, **Stripe** (multi-`v1`, overflow-safe `±300s` live timestamp tolerance, fresh timestamp re-sign), **Razorpay**, and **Generic** custom headers using AES-256-GCM encrypted secrets. Endpoints can opt into strict `hmac_enforce` mode to fail closed (`401`) before storage, forwarding, or SSE publish.
 - **JSONPath PII Redaction:** Redacts configured JSON fields (`$.card.number`, `$..password`, `$.items[*].ssn`) to `"[REDACTED]"` *after* HMAC verification and *before* PostgreSQL storage, while forwarding original unredacted bytes to live tunnels so localhost signature checks still pass.
-- **Real-Time Web Inspector (Next.js 16 + SSE):** Live `EventSource` stream with method/state/HMAC/body filtering, sensitive header masking (`?unmask=true` with `Cache-Control: no-store`), binary hex/base64 inspection, side-by-side response diffing, and POSIX-safe Copy as cURL (`-g`, base64 binary piping).
+- **Real-Time Web Inspector (Next.js 16 + SSE):** Live `EventSource` stream with method/state/HMAC/body filtering, sensitive header masking on user endpoints (masked by default, owner-only `?unmask=true` with `Cache-Control: no-store`), binary hex/base64 inspection, side-by-side response diffing, and POSIX-safe Copy as cURL (`-g`, base64 binary piping).
 - **Scheduled, Bulk & Burst Replay:** Schedule delayed replays (`1..86400s`), bulk-replay up to `50` events, or run concurrent burst tests (`1..100` copies, `1..20` concurrency) with latency percentiles (`min`/`avg`/`p95`/`max`) via a pluggable `JobDispatcher`.
-- **Anonymous Quick Capture Sandboxes:** Spin up 24h zero-login webhook endpoints (`POST /api/v1/sandbox`, `100 KiB` payload cap, `100` events, `30 req/min/IP`) for instant inspection.
+- **Anonymous Quick Capture Sandboxes:** Spin up 24h zero-login webhook endpoints (`POST /api/v1/sandbox`, `100 KiB` payload cap, `100` events, `30 req/min/IP`) that permanently mask sensitive headers (`Authorization`, `Cookie`, `X-Api-Key`) to `[MASKED]` at ingress before storage (`?unmask=true` is disabled on sandboxes).
 
 ## Architecture Overview
 
@@ -167,7 +167,8 @@ Global flag available on all commands: `--server <url>` (overrides `HOOKTAP_SERV
 - **Offline Buffering & Auto-Drainer:** Offline non-sandbox webhooks push atomically to `buffer:{endpoint_id}` via Lua (`RPUSH` + `LTRIM -500 -1` + `EXPIRE`). Reconnecting triggers a single-flight `Drainer` (`5` workers, `50ms` pacing, `200ms–1s` saturation backoff) that re-queues items to the head (`LPUSH`) on mid-drain disconnect, saturation, or forced shutdown.
 - **Cryptographic & PII Guarantees:** HMAC-SHA256 verification runs over exact `raw_body` bytes before JSONPath redaction (`UseNumber()` + `SetEscapeHTML(false)` preserves 64-bit ints and `&`/`<`/`>`). Redaction rules are capped (`<= 50` rules, `<= 256B`, `<= 32` segments, `<= 3` recursive `..` operators) with a `100,000`-step traversal budget against `$..` recursion bombs. HMAC secrets and pending device-code tokens are encrypted at rest with AES-256-GCM and zeroed (`clear(secret)`) after use.
 - **Pluggable `JobDispatcher` Seam:** Business logic executes identically in `DISPATCHER=redis` (local ready list + delayed ZSET promoted atomically via Lua) and `DISPATCHER=scheduler` (REST `POST ${SCHEDULER_API_URL}/v1/jobs` with `Idempotency-Key`, `10s` timeout, jittered retries on transport/`429`/`5xx`). `/internal/jobs/{replay,burst,retention}` routes verify raw-body HMAC-SHA256 and overflow-safe `±5m` timestamp skew, backed by Redis idempotency keys (`idem:replay:*`, `idem:burst:*`) and per-endpoint burst locks (`lock:burst:*`).
-- **Hardening & Adversarial Test Posture:** Verified with `go test -race -count=5`, 4 native Go fuzz targets (~4M executions across `redaction`, `hmac`, `jobs`, and `forwarder`), a 14-route cross-tenant IDOR matrix, NUL-safe PostgreSQL binary search (`?q=`), `1 MiB` `http.MaxBytesReader` API body caps (`413`), fail-fast production secret validation, `TRUSTED_PROXIES` anti-spoofing (`nil` default) with atomic Lua rate limiting, graceful SSE/tunnel/worker `SIGINT` shutdown, and CLI/cURL control-character sanitization.
+- **Ingress Passthrough Hardening & Optional Split Origin:** Tunneled `/in/*` responses pass through `SanitizeResponseHeaders` (stripping `Set-Cookie*`, `Content-Security-Policy*`, `Strict-Transport-Security`, `Clear-Site-Data`, `Public-Key-Pins`, `Refresh`, `Alt-Svc`, `X-Frame-Options`, `Permissions-Policy`, `Access-Control-*`, `Cross-Origin-*`, `Content-Length`, and hop-by-hop headers), unconditionally force `Content-Security-Policy: sandbox; default-src 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and default `Cache-Control: no-store`, and neutralize active browser MIME types (`text/html`, `application/xhtml+xml`, `image/svg+xml`, `text/xml`, `application/xml`) to `text/plain; charset=utf-8` while preserving exact raw response body bytes (trade-off: XML webhook consumers such as TwiML receive `text/plain; charset=utf-8` instead of `application/xml` on `/in/*` passthrough). For full browser origin separation, configure `INGRESS_PUBLIC_DOMAIN` + `HOOKTAP_INGRESS_DOMAIN` with `CADDYFILE=./deploy/Caddyfile.split-origin` (session cookies remain host-only).
+- **Hardening & Adversarial Test Posture:** Verified with `go test -race`, 4 native Go fuzz targets (30s each across `redaction`, `hmac`, `jobs`, and `forwarder`), an isolated end-to-end `./scripts/smoke-security.sh` suite (including a 250-concurrent PostgreSQL advisory-lock sandbox cap test), cross-tenant IDOR matrix, NUL-safe PostgreSQL binary search (`?q=`), `1 MiB` API body caps (`413`), non-local default-secret rejection across `ENCRYPTION_KEY`/`SESSION_SECRET`/`SCHEDULER_WEBHOOK_SECRET`, fail-closed auth/sandbox/job limiters (`503` on Redis outage) vs. fail-open ingress limits (`per-IP`, `per-endpoint`, daily UTC cap), anti-phishing `/device` approval + `/device/deny` + invalid-code lockout, WebSocket `OriginPatterns` enforcement, permanent sandbox ingress header masking, `TRUSTED_PROXIES` anti-spoofing (`nil` default), graceful `SIGINT` shutdown, and CLI/cURL control-character sanitization.
 
 ## Configuration
 
@@ -178,21 +179,27 @@ All variables are loaded in [`services/server/internal/config/config.go`](servic
 | `APP_ENV` | `development` | Set `production` to enable Gin release mode, `Secure` cookies, and fail-fast secret checks. |
 | `SERVER_PORT` | `8080` | Internal HTTP listen port for the Go server. |
 | `WEB_ORIGIN` | `http://localhost:3000` | Explicit CORS origin echoed with `Access-Control-Allow-Credentials: true`. |
-| `INGRESS_BASE_URL` | `http://localhost:8080` | Public base URL used to construct `/in/:slug` ingress URLs. |
+| `INGRESS_BASE_URL` | `http://localhost:8080` | Public base URL used to construct `/in/:slug` ingress URLs (when unset and `INGRESS_PUBLIC_DOMAIN` is set, derived as `<scheme>://<INGRESS_PUBLIC_DOMAIN>`). |
+| `INGRESS_PUBLIC_DOMAIN` | *(empty)* | Optional dedicated ingress hostname (e.g., `in.hooktap.example.com`). Enables server-side Host Guard (`404` on `/in/*` for mismatched hosts), decouples `GITHUB_CALLBACK_URL` default onto `WEB_ORIGIN`, and pairs with `HOOKTAP_INGRESS_DOMAIN` + `CADDYFILE=./deploy/Caddyfile.split-origin`. Logs a startup warning in `production` when unset. |
 | `WILDCARD_INGRESS_DOMAIN` | *(empty)* | Optional domain enabling `<slug>.<domain>` subdomain ingress routing. |
 | `TRUSTED_PROXIES` | *(empty / `nil`)* | Optional comma-separated proxy CIDRs; `nil` ignores spoofed `X-Forwarded-For` headers. |
 | `DATABASE_URL` | `postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable` | PostgreSQL connection string (`pgxpool`). |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis URL for presence, offline buffers, rate limits, SSE Pub/Sub, and local job queues. |
-| `ENCRYPTION_KEY` | dev 32-byte hex | **Required in `production`** (64 hex chars / 32 bytes for AES-256-GCM). |
-| `SESSION_SECRET` | dev default | **Required in `production`** (non-default, `>= 32` bytes; signs `ht_oauth_state`). |
-| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | *(empty)* | GitHub OAuth app credentials; callback defaults to `<INGRESS_BASE_URL>/api/v1/auth/github/callback`. |
+| `ENCRYPTION_KEY` | dev 32-byte hex | **Required non-default outside `development`/`test` and on any non-local origin** (64 hex chars / 32 bytes for AES-256-GCM; generate with `openssl rand -hex 32`). |
+| `SESSION_SECRET` | dev default | **Required non-default in `production` (`>= 32` bytes) and on any non-local origin**; signs `ht_oauth_state`. |
+| `ALLOW_INSECURE_DEFAULT_KEYS` | `false` | Escape hatch (`true`) allowing default dev keys on non-local hosts or non-prod envs with a loud warning; never bypasses `APP_ENV=production`. |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | *(empty)* | GitHub OAuth app credentials; callback defaults to `<WEB_ORIGIN>/api/v1/auth/github/callback` when `INGRESS_PUBLIC_DOMAIN` is set, otherwise `<INGRESS_BASE_URL>/api/v1/auth/github/callback`. |
 | `MAX_BODY_BYTES` | `2097152` | Max user webhook payload size (`2 MiB`; sandboxes are fixed at `100 KiB`). |
 | `FORWARD_TIMEOUT_MS` | `25000` | Per-request timeout (`ms`) waiting for localhost tunnel response (`504` on expiry). |
 | `BUFFER_MAX_EVENTS` | `500` | Max queued offline events per endpoint in Redis (`buffer:{endpoint_id}`). |
 | `EVENT_RETENTION_DAYS` | `7` | Retention window for captured user events (swept every `15m` or via `/internal/jobs/retention`). |
+| `INGRESS_RATE_LIMIT_PER_IP_PER_MIN` / `INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN` / `MAX_EVENTS_PER_ENDPOINT_PER_DAY` | `120` / `600` / `10000` | Non-sandbox `/in/*` rate limits and UTC daily event storage cap enforced before reading body or writing to Postgres. |
+| `STRIPE_TIMESTAMP_TOLERANCE_SEC` | `300` | Live ingress `Stripe-Signature` past/future skew tolerance in seconds (`0` disables; stored replay verification remains tolerance-free). |
+| `DEVICE_START_RATE_LIMIT_PER_HR` / `DEVICE_POLL_RATE_LIMIT_PER_MIN` / `DEVICE_APPROVE_RATE_LIMIT_PER_MIN` | `20` / `60` / `10` | Fail-closed (`503` on Redis error) rate limits for CLI Device Code auth (`/device/start`, `/device/poll`, `/device/approve` & `/deny`). |
+| `DEVICE_APPROVE_MAX_FAILURES` / `DEVICE_APPROVE_LOCKOUT_SEC` | `5` / `300` | Per-user invalid-code lockout threshold and duration (`429` + `Retry-After` even for valid codes while locked). |
 | `DISPATCHER` | `redis` | `redis` (in-process worker) or `scheduler` (external REST scheduler). |
 | `SCHEDULER_API_URL` / `SCHEDULER_API_KEY` / `SERVER_PUBLIC_URL` | *(empty)* / `http://server:8080` | **Required in `production`** when `DISPATCHER=scheduler` (non-prod logs warning and falls back to `redis`). |
-| `SCHEDULER_WEBHOOK_SECRET` | `dev-webhook-secret` | **Required non-default in `production`**; authenticates `POST /internal/jobs/*`. |
+| `SCHEDULER_WEBHOOK_SECRET` | `dev-webhook-secret` | **Required non-default in `production` and on any non-local origin**; authenticates `POST /internal/jobs/*`. |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | Build-time Docker arg (`web.build.args`) inlined into the Next.js client bundle. |
 | `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `SERVER_HOST_PORT`, `WEB_HOST_PORT` | `5432`, `6379`, `8080`, `3000` | Optional host port overrides in `docker-compose.yml`. |
 
@@ -228,10 +235,13 @@ cd cli/hooktap && go build -o /tmp/hooktap . && /tmp/hooktap --version
 
 # Web Inspector tests (Node 22+), lint, typecheck & production build
 cd apps/web
-node --experimental-strip-types --test lib/security.test.mts
+node --experimental-strip-types --test lib/*.test.mts
 npm run lint
 npm run typecheck
 npm run build
+
+# Isolated end-to-end security smoke suite (uses -p hooktap-smoke on ports 18080/13000/15432/16379)
+./scripts/smoke-security.sh
 ```
 
 ## Project Structure & Docs
@@ -241,7 +251,8 @@ HookTap/
 ├── services/server/     # Go API, L7 ingress, WS tunnel hub/drainer, HMAC, redaction, jobs & SSE
 ├── cli/hooktap/         # Cobra CLI (login, logout, status, connect, replay) + raw-byte forwarder
 ├── apps/web/            # Next.js 16.5 Web Inspector UI (Sandbox, Dashboard, Device, Inspector)
-├── migrations/          # PostgreSQL SQL migrations (0001_init.sql)
+├── migrations/          # PostgreSQL SQL migrations (0001_init.sql, 0002_hmac_enforce.sql)
+├── scripts/             # Isolated security smoke suite (smoke-security.sh)
 ├── docs/                # Engineering reference docs (docs/agent/) and chunk debriefs (docs/notes/)
 ├── docker-compose.yml   # Postgres 17, Redis 7.4, Go server, and Next.js standalone web stack
 └── go.work              # Go workspace linking services/server and cli/hooktap

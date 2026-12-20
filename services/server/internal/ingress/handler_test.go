@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +62,26 @@ func (s *memoryStore) CountEventsByEndpoint(_ context.Context, endpointID string
 func (s *memoryStore) InsertEvent(_ context.Context, ev *db.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.ID = fmt.Sprintf("evt-%d", len(s.events)+1)
+	ev.ReceivedAt = time.Now().UTC()
+	copied := *ev
+	copied.RawBody = append([]byte(nil), ev.RawBody...)
+	s.events = append(s.events, &copied)
+	return nil
+}
+
+func (s *memoryStore) InsertEventWithCap(_ context.Context, ev *db.Event, maxEvents int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, existing := range s.events {
+		if existing.EndpointID == ev.EndpointID {
+			count++
+		}
+	}
+	if count >= maxEvents {
+		return db.ErrSandboxEventCapReached
+	}
 	ev.ID = fmt.Sprintf("evt-%d", len(s.events)+1)
 	ev.ReceivedAt = time.Now().UTC()
 	copied := *ev
@@ -479,9 +501,11 @@ func (b *stubBuffer) Push(_ context.Context, endpointID, eventID string) error {
 	return nil
 }
 
-func (b *stubBuffer) Pop(_ context.Context, _ string) (string, bool, error)  { return "", false, nil }
-func (b *stubBuffer) RequeueFront(_ context.Context, _, _ string) error      { return nil }
-func (b *stubBuffer) Len(_ context.Context, epID string) (int64, error)      { return int64(len(b.pushed[epID])), nil }
+func (b *stubBuffer) Pop(_ context.Context, _ string) (string, bool, error) { return "", false, nil }
+func (b *stubBuffer) RequeueFront(_ context.Context, _, _ string) error     { return nil }
+func (b *stubBuffer) Len(_ context.Context, epID string) (int64, error) {
+	return int64(len(b.pushed[epID])), nil
+}
 func (b *stubBuffer) LenMap(_ context.Context, _ []string) (map[string]int64, error) { return nil, nil }
 
 func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
@@ -515,14 +539,16 @@ func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
 		},
 	}
 
+	fixedNow := time.Unix(1700000500, 0).UTC()
 	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
 		WithTunnelForwarder(offlineFwd, store).
 		WithOfflineBuffer(buf).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithClock(func() time.Time { return fixedNow })
 	router := setupRouter(h, "")
 
 	rawBody := []byte("{  \"id\" : \"evt_123\" , \"amount\": 500 }\n")
-	signedHdrs, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1700000500, 0).UTC())
+	signedHdrs, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, fixedNow)
 	if err != nil || signedHdrs == nil {
 		t.Fatalf("sign stripe: %v", err)
 	}
@@ -600,13 +626,15 @@ func TestIngressRedactionAfterHMACPreservesLiveForward(t *testing.T) {
 		},
 	}
 
+	fixedNow := time.Unix(1730000100, 0).UTC()
 	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
 		WithTunnelForwarder(fwd, store).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithClock(func() time.Time { return fixedNow })
 	router := setupRouter(h, "")
 
 	rawBody := []byte(`{"card":{"number":"4242-4242-4242-4242","brand":"visa"},"password":"hunter2","url":"https://a.test/?x=1&y=2"}`)
-	_, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1730000100, 0).UTC())
+	_, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, fixedNow)
 	if err != nil {
 		t.Fatalf("sign stripe: %v", err)
 	}
@@ -646,5 +674,117 @@ func TestIngressRedactionAfterHMACPreservesLiveForward(t *testing.T) {
 	}
 	if !bytes.Equal(forwardedRaw, rawBody) {
 		t.Fatalf("expected live forward to receive original unredacted bytes, got %q", string(forwardedRaw))
+	}
+}
+
+func TestIngressSandboxMasksSensitiveHeadersBeforeStorageAndSSE(t *testing.T) {
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sb := &db.Endpoint{
+		ID:            "ep-sb-mask",
+		Slug:          "sb-mask-test",
+		Name:          "Sandbox Masking",
+		IsSandbox:     true,
+		MaskedHeaders: []string{"authorization", "cookie", "x-api-key"},
+		ExpiresAt:     &exp,
+	}
+	store := newMemoryStore(sb)
+	pub := &memoryPublisher{}
+	h := NewHandler(store, newMemoryLimiter(), pub, 2<<20, 7)
+	router := setupRouter(h, "")
+
+	const (
+		rawAuth   = "Bearer super_secret_sandbox_auth"
+		rawCookie = "session=secret_cookie_val"
+		rawAPIKey = "sk_live_sandbox_secret_key"
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/in/sb-mask-test", strings.NewReader(`{"ok":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", rawAuth)
+	req.Header.Set("Cookie", rawCookie)
+	req.Header.Set("X-Api-Key", rawAPIKey)
+	req.Header.Set("X-Benign", "visible-value")
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sandbox ingress: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if len(store.events) != 1 || len(pub.events) != 1 {
+		t.Fatalf("expected 1 stored event and 1 SSE summary, got db=%d sse=%d", len(store.events), len(pub.events))
+	}
+
+	ev := store.events[0]
+	for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key"} {
+		vals := ev.Headers[hdr]
+		if len(vals) != 1 || vals[0] != "[MASKED]" {
+			t.Fatalf("expected stored %s header to be [MASKED], got %v", hdr, vals)
+		}
+	}
+	if vals := ev.Headers["X-Benign"]; len(vals) != 1 || vals[0] != "visible-value" {
+		t.Fatalf("expected benign header preserved, got %v", vals)
+	}
+
+	evJSON, _ := json.Marshal(ev)
+	sseJSON, _ := json.Marshal(pub.events[0])
+	for _, rawSecret := range []string{rawAuth, rawCookie, rawAPIKey} {
+		if strings.Contains(string(evJSON), rawSecret) {
+			t.Fatalf("raw sandbox header %q leaked into stored event JSON: %s", rawSecret, string(evJSON))
+		}
+		if strings.Contains(string(sseJSON), rawSecret) {
+			t.Fatalf("raw sandbox header %q leaked into published SSE summary: %s", rawSecret, string(sseJSON))
+		}
+	}
+}
+
+func TestIngressSandboxAtomicEventCapUnit(t *testing.T) {
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sb := &db.Endpoint{
+		ID:        "ep-sb-cap",
+		Slug:      "sb-cap-unit",
+		Name:      "Sandbox Cap Unit",
+		IsSandbox: true,
+		ExpiresAt: &exp,
+	}
+	store := newMemoryStore(sb)
+	pub := &memoryPublisher{}
+	// Nil limiter so all 150 concurrent requests exercise the atomic cap insert directly.
+	h := NewHandler(store, nil, pub, 2<<20, 7)
+	router := setupRouter(h, "")
+
+	const totalRequests = 150
+	var okCount, capCount, otherCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(totalRequests)
+	for i := 0; i < totalRequests; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/in/sb-cap-unit", strings.NewReader(fmt.Sprintf(`{"n":%d}`, idx)))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusTooManyRequests:
+				capCount.Add(1)
+			default:
+				otherCount.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != SandboxMaxEvents || capCount.Load() != totalRequests-SandboxMaxEvents || otherCount.Load() != 0 {
+		t.Fatalf("got 200=%d 429=%d other=%d, want 200=%d 429=%d other=0",
+			okCount.Load(), capCount.Load(), otherCount.Load(), SandboxMaxEvents, totalRequests-SandboxMaxEvents)
+	}
+	if len(store.events) != SandboxMaxEvents {
+		t.Fatalf("stored events = %d, want exact %d", len(store.events), SandboxMaxEvents)
+	}
+	if len(pub.events) != SandboxMaxEvents {
+		t.Fatalf("published SSE events = %d, want exact %d", len(pub.events), SandboxMaxEvents)
 	}
 }

@@ -21,6 +21,7 @@ type Store interface {
 	RevokeCLITokenByHash(ctx context.Context, tokenHash []byte) error
 	CreateDeviceCode(ctx context.Context, deviceCodeHash []byte, userCode string, expiresAt time.Time) error
 	ApproveDeviceCodeWithToken(ctx context.Context, userCode, userID, tokenName, tokenPrefix string, tokenHash, issuedTokenEnc []byte) error
+	DenyDeviceCode(ctx context.Context, userCode, userID string) error
 	ConsumeDeviceCode(ctx context.Context, deviceCodeHash []byte) (issuedTokenEnc []byte, githubHandle string, err error)
 }
 

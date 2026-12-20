@@ -17,6 +17,7 @@ var (
 	ErrAuthPending    = errors.New("authorization_pending")
 	ErrTokenExpired   = errors.New("expired_token")
 	ErrAccessDenied   = errors.New("access_denied")
+	ErrSlowDown       = errors.New("slow_down")
 	ErrDeviceConsumed = errors.New("device code already consumed")
 	ErrTunnelOffline  = errors.New("TUNNEL_OFFLINE")
 )
@@ -150,6 +151,8 @@ func (c *RESTClient) DevicePoll(ctx context.Context, deviceCode string) (*Device
 		return nil, ErrTokenExpired
 	case "access_denied":
 		return nil, ErrAccessDenied
+	case "slow_down":
+		return nil, ErrSlowDown
 	case "consumed":
 		return nil, ErrDeviceConsumed
 	default:

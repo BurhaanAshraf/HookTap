@@ -17,8 +17,8 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
 	"github.com/hooktap/hooktap/services/server/internal/db"
 	"github.com/hooktap/hooktap/services/server/internal/dispatcher"
-	"github.com/hooktap/hooktap/services/server/internal/ingress"
 	"github.com/hooktap/hooktap/services/server/internal/jobs"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 )
 
 const (
@@ -44,7 +44,7 @@ type JobsHandler struct {
 	tunnel     JobsTunnelChecker
 	dispatcher dispatcher.JobDispatcher
 	state      jobs.StateStore
-	limiter    ingress.RateLimiter
+	limiter    ratelimit.RateLimiter
 	now        func() time.Time
 }
 
@@ -54,7 +54,7 @@ func NewJobsHandler(
 	tunnelChecker JobsTunnelChecker,
 	disp dispatcher.JobDispatcher,
 	state jobs.StateStore,
-	limiter ingress.RateLimiter,
+	limiter ratelimit.RateLimiter,
 ) *JobsHandler {
 	return &JobsHandler{
 		repo:       repo,
@@ -490,13 +490,17 @@ func (h *JobsHandler) GetJob(c *gin.Context) {
 }
 
 func (h *JobsHandler) enforceJobRateLimit(c *gin.Context, endpointID string) bool {
-	if h.limiter == nil {
-		return true
-	}
 	key := fmt.Sprintf("rl:jobs:%s", endpointID)
-	allowed, retryAfter, err := h.limiter.Allow(c.Request.Context(), key, JobsRateLimitPerMin, time.Minute)
-	if err == nil && !allowed {
+	allowed, retryAfter, err := ratelimit.AllowOrDeny(c.Request.Context(), h.limiter, key, JobsRateLimitPerMin, time.Minute, true)
+	if !allowed {
 		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":       "rate limit service unavailable",
+				"retry_after": retryAfter,
+			})
+			return false
+		}
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error":       "job submission rate limit exceeded (30 req/min per endpoint)",
 			"retry_after": retryAfter,

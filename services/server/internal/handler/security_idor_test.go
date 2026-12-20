@@ -135,6 +135,19 @@ func (s *fullMemStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, u
 	}
 	return db.ErrDeviceCodeInvalidOrExpired
 }
+func (s *fullMemStore) DenyDeviceCode(_ context.Context, userCode, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, dc := range s.deviceCodes {
+		if dc.userCode == userCode && dc.status == "pending" && time.Now().Before(dc.exp) {
+			dc.status = "denied"
+			dc.userID = userID
+			dc.encToken = nil
+			return nil
+		}
+	}
+	return db.ErrDeviceCodeInvalidOrExpired
+}
 func (s *fullMemStore) ConsumeDeviceCode(_ context.Context, hash []byte) ([]byte, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,6 +211,7 @@ func (s *fullMemStore) CreateEndpoint(_ context.Context, p db.CreateEndpointPara
 		HMACProvider:        p.HMACProvider,
 		HMACHeaderName:      p.HMACHeaderName,
 		EncryptedHMACSecret: append([]byte(nil), p.EncryptedHMACSecret...),
+		HMACEnforce:         p.HMACEnforce,
 		RedactJSONPaths:     p.RedactJSONPaths,
 		MaskedHeaders:       p.MaskedHeaders,
 	}
@@ -216,6 +230,7 @@ func (s *fullMemStore) UpdateEndpoint(_ context.Context, p db.UpdateEndpointPara
 	ep.HMACProvider = p.HMACProvider
 	ep.HMACHeaderName = p.HMACHeaderName
 	ep.EncryptedHMACSecret = append([]byte(nil), p.EncryptedHMACSecret...)
+	ep.HMACEnforce = p.HMACEnforce
 	ep.RedactJSONPaths = p.RedactJSONPaths
 	ep.MaskedHeaders = p.MaskedHeaders
 	return ep, nil
@@ -244,6 +259,25 @@ func (s *fullMemStore) CountEventsByEndpoint(_ context.Context, endpointID strin
 func (s *fullMemStore) InsertEvent(_ context.Context, ev *db.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.ID = fmt.Sprintf("ev-%d", len(s.events)+1)
+	ev.ReceivedAt = time.Now().UTC()
+	cp := *ev
+	cp.RawBody = append([]byte(nil), ev.RawBody...)
+	s.events[ev.ID] = &cp
+	return nil
+}
+func (s *fullMemStore) InsertEventWithCap(_ context.Context, ev *db.Event, maxEvents int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, existing := range s.events {
+		if existing.EndpointID == ev.EndpointID {
+			count++
+		}
+	}
+	if count >= maxEvents {
+		return db.ErrSandboxEventCapReached
+	}
 	ev.ID = fmt.Sprintf("ev-%d", len(s.events)+1)
 	ev.ReceivedAt = time.Now().UTC()
 	cp := *ev
@@ -349,6 +383,7 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 		OfflineStatusCode:   202,
 		HMACProvider:        "stripe",
 		EncryptedHMACSecret: encSec,
+		HMACEnforce:         true,
 		MaskedHeaders:       []string{"authorization"},
 	}
 	store.endpoints[epA.ID] = epA
@@ -404,6 +439,7 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 	}{
 		{"get_endpoint", http.MethodGet, "/api/v1/endpoints/ep-alice", ""},
 		{"patch_endpoint", http.MethodPatch, "/api/v1/endpoints/ep-alice", `{"name":"pwned"}`},
+		{"patch_endpoint_hmac_enforce", http.MethodPatch, "/api/v1/endpoints/ep-alice", `{"hmac_enforce":false}`},
 		{"delete_endpoint", http.MethodDelete, "/api/v1/endpoints/ep-alice", ""},
 		{"list_events", http.MethodGet, "/api/v1/endpoints/ep-alice/events", ""},
 		{"get_event", http.MethodGet, "/api/v1/events/ev-alice", ""},
@@ -455,6 +491,10 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 		if w2.Code != http.StatusNotFound {
 			t.Errorf("UserB bearer IDOR %s: got %d, want 404 (body=%s)", tc.name, w2.Code, w2.Body.String())
 		}
+	}
+
+	if !epA.HMACEnforce {
+		t.Fatalf("UserB IDOR mutated UserA hmac_enforce to false")
 	}
 
 	// Verify User B WS tunnel connection to User A's slug fails with WS close 4003.
@@ -513,7 +553,7 @@ func TestSecretHygieneBoundaryCapsAndRateLimits(t *testing.T) {
 		Name:          "Sandbox",
 		IsSandbox:     true,
 		ExpiresAt:     &sbExp,
-		MaskedHeaders: []string{"authorization"},
+		MaskedHeaders: []string{"authorization", "cookie", "x-api-key"},
 	}
 	store.events["ev-1"] = &db.Event{
 		ID:         "ev-1",
@@ -727,6 +767,41 @@ func TestSecretHygieneBoundaryCapsAndRateLimits(t *testing.T) {
 	_ = json.Unmarshal(wNul.Body.Bytes(), &nulResp)
 	if !nulResp.IsBinary {
 		t.Fatalf("M2: expected NUL-containing payload to have is_binary=true")
+	}
+
+	// 8b. Sandbox ingress masks Authorization/Cookie/X-Api-Key before storage and ?unmask=true cannot reveal them.
+	wSbIng := httptest.NewRecorder()
+	reqSbIng := httptest.NewRequest(http.MethodPost, "/in/sb-1", strings.NewReader(`{"sb":true}`))
+	reqSbIng.RemoteAddr = "198.51.100.77:12345"
+	reqSbIng.Header.Set("Authorization", "Bearer sandbox_secret_auth_99")
+	reqSbIng.Header.Set("Cookie", "sid=sandbox_secret_cookie_99")
+	reqSbIng.Header.Set("X-Api-Key", "sandbox_secret_key_99")
+	r.ServeHTTP(wSbIng, reqSbIng)
+	if wSbIng.Code != http.StatusOK {
+		t.Fatalf("sandbox ingress for masking check: got %d (%s)", wSbIng.Code, wSbIng.Body.String())
+	}
+	var sbIngResp struct {
+		EventID string `json:"event_id"`
+	}
+	_ = json.Unmarshal(wSbIng.Body.Bytes(), &sbIngResp)
+	wSbGet := httptest.NewRecorder()
+	r.ServeHTTP(wSbGet, httptest.NewRequest(http.MethodGet, "/api/v1/events/"+sbIngResp.EventID+"?unmask=true", nil))
+	if wSbGet.Code != http.StatusOK {
+		t.Fatalf("sandbox GET ?unmask=true: got %d (%s)", wSbGet.Code, wSbGet.Body.String())
+	}
+	for _, leaked := range []string{"sandbox_secret_auth_99", "sandbox_secret_cookie_99", "sandbox_secret_key_99"} {
+		if strings.Contains(wSbGet.Body.String(), leaked) {
+			t.Fatalf("Finding 7: sandbox ?unmask=true leaked %q", leaked)
+		}
+	}
+	var sbEvResp struct {
+		Headers map[string][]string `json:"headers"`
+	}
+	_ = json.Unmarshal(wSbGet.Body.Bytes(), &sbEvResp)
+	for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key"} {
+		if vals := sbEvResp.Headers[hdr]; len(vals) != 1 || vals[0] != "[MASKED]" {
+			t.Fatalf("Finding 7: expected sandbox %s=[MASKED], got %v", hdr, vals)
+		}
 	}
 
 	// 9. Delete endpoint evicts active tunnel and clears buffer (L1).

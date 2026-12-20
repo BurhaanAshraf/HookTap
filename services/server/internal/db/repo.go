@@ -13,7 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrNotFound = errors.New("db: record not found")
+var (
+	ErrNotFound               = errors.New("db: record not found")
+	ErrSandboxEventCapReached = errors.New("db: sandbox event cap reached")
+)
 
 // Endpoint represents a row in the endpoints table.
 type Endpoint struct {
@@ -26,6 +29,7 @@ type Endpoint struct {
 	HMACProvider        string     `json:"hmac_provider"`
 	HMACHeaderName      *string    `json:"hmac_header_name,omitempty"`
 	EncryptedHMACSecret []byte     `json:"-"`
+	HMACEnforce         bool       `json:"hmac_enforce"`
 	RedactJSONPaths     []string   `json:"redact_json_paths"`
 	MaskedHeaders       []string   `json:"masked_headers"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
@@ -95,7 +99,7 @@ func (r *Repository) CreateSandboxEndpoint(ctx context.Context, slug, name strin
 		INSERT INTO endpoints (slug, name, is_sandbox, expires_at)
 		VALUES ($1, $2, true, $3)
 		RETURNING id, user_id, slug, name, is_sandbox, offline_status_code,
-		          hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		          hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		          redact_json_paths, masked_headers, expires_at, created_at, updated_at
 	`
 	row := r.pool.QueryRow(ctx, q, slug, name, expiresAt)
@@ -106,7 +110,7 @@ func (r *Repository) CreateSandboxEndpoint(ctx context.Context, slug, name strin
 func (r *Repository) GetEndpointBySlug(ctx context.Context, slug string) (*Endpoint, error) {
 	const q = `
 		SELECT id, user_id, slug, name, is_sandbox, offline_status_code,
-		       hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		       hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		       redact_json_paths, masked_headers, expires_at, created_at, updated_at
 		FROM endpoints
 		WHERE slug = $1
@@ -123,7 +127,7 @@ func (r *Repository) GetEndpointBySlug(ctx context.Context, slug string) (*Endpo
 func (r *Repository) GetEndpointByID(ctx context.Context, id string) (*Endpoint, error) {
 	const q = `
 		SELECT id, user_id, slug, name, is_sandbox, offline_status_code,
-		       hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		       hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		       redact_json_paths, masked_headers, expires_at, created_at, updated_at
 		FROM endpoints
 		WHERE id = $1
@@ -177,6 +181,63 @@ func (r *Repository) InsertEvent(ctx context.Context, ev *Event) error {
 	).Scan(&ev.ID, &ev.ReceivedAt)
 	if err != nil {
 		return fmt.Errorf("db: insert event: %w", err)
+	}
+	return nil
+}
+
+// InsertEventWithCap atomically checks that the endpoint has fewer than maxEvents stored events
+// and inserts ev within a single transaction serialized per endpoint via pg_advisory_xact_lock.
+// Returns ErrSandboxEventCapReached if the cap has already been reached.
+func (r *Repository) InsertEventWithCap(ctx context.Context, ev *Event, maxEvents int) error {
+	headersBytes, err := json.Marshal(ev.Headers)
+	if err != nil {
+		return fmt.Errorf("db: marshal headers: %w", err)
+	}
+	rawBody := ev.RawBody
+	if rawBody == nil {
+		rawBody = []byte{}
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db: begin capped event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Advisory transaction lock serialized by endpoint_id::text prevents READ COMMITTED
+	// concurrent transactions from both observing COUNT(*) < maxEvents and overshooting the cap.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, ev.EndpointID); err != nil {
+		return fmt.Errorf("db: lock sandbox cap: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM events WHERE endpoint_id = $1`, ev.EndpointID).Scan(&count); err != nil {
+		return fmt.Errorf("db: count capped events: %w", err)
+	}
+	if count >= maxEvents {
+		return ErrSandboxEventCapReached
+	}
+
+	const q = `
+		INSERT INTO events (
+			endpoint_id, method, subpath, query_string, headers_json,
+			raw_body, body_size_bytes, content_type, source_ip,
+			hmac_verified, is_redacted, delivery_state, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id, received_at
+	`
+	if err := tx.QueryRow(
+		ctx, q,
+		ev.EndpointID, ev.Method, ev.Subpath, ev.QueryString, headersBytes,
+		rawBody, ev.BodySizeBytes, ev.ContentType, ev.SourceIP,
+		ev.HMACVerified, ev.IsRedacted, ev.DeliveryState, ev.ExpiresAt,
+	).Scan(&ev.ID, &ev.ReceivedAt); err != nil {
+		return fmt.Errorf("db: insert capped event: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("db: commit capped event tx: %w", err)
 	}
 	return nil
 }
@@ -273,7 +334,7 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 		       e.raw_body, e.body_size_bytes, e.content_type, e.source_ip,
 		       e.hmac_verified, e.is_redacted, e.delivery_state, e.received_at, e.expires_at,
 		       ep.id, ep.user_id, ep.slug, ep.name, ep.is_sandbox, ep.offline_status_code,
-		       ep.hmac_provider, ep.hmac_header_name, ep.encrypted_hmac_secret,
+		       ep.hmac_provider, ep.hmac_header_name, ep.encrypted_hmac_secret, ep.hmac_enforce,
 		       ep.redact_json_paths, ep.masked_headers, ep.expires_at, ep.created_at, ep.updated_at
 		FROM events e
 		JOIN endpoints ep ON ep.id = e.endpoint_id
@@ -282,18 +343,18 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 		  AND (ep.expires_at IS NULL OR ep.expires_at > now())
 	`
 	var (
-		ev           Event
-		ep           Endpoint
-		headersJSON  []byte
-		redactJSON   []byte
-		maskedJSON   []byte
+		ev          Event
+		ep          Endpoint
+		headersJSON []byte
+		redactJSON  []byte
+		maskedJSON  []byte
 	)
 	err := r.pool.QueryRow(ctx, q, id).Scan(
 		&ev.ID, &ev.EndpointID, &ev.Method, &ev.Subpath, &ev.QueryString, &headersJSON,
 		&ev.RawBody, &ev.BodySizeBytes, &ev.ContentType, &ev.SourceIP,
 		&ev.HMACVerified, &ev.IsRedacted, &ev.DeliveryState, &ev.ReceivedAt, &ev.ExpiresAt,
 		&ep.ID, &ep.UserID, &ep.Slug, &ep.Name, &ep.IsSandbox, &ep.OfflineStatusCode,
-		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret,
+		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret, &ep.HMACEnforce,
 		&redactJSON, &maskedJSON, &ep.ExpiresAt, &ep.CreatedAt, &ep.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -325,7 +386,7 @@ func scanEndpoint(row pgx.Row) (*Endpoint, error) {
 	)
 	err := row.Scan(
 		&ep.ID, &ep.UserID, &ep.Slug, &ep.Name, &ep.IsSandbox, &ep.OfflineStatusCode,
-		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret,
+		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret, &ep.HMACEnforce,
 		&redactJSON, &maskedJSON, &ep.ExpiresAt, &ep.CreatedAt, &ep.UpdatedAt,
 	)
 	if err != nil {

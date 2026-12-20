@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -149,6 +152,144 @@ func TestHMACGoldenVectorsAndTampering(t *testing.T) {
 		}
 		if _, err := htmac.Verify(htmac.ProviderGitHub, "", nil, nil, rawBody); !errors.Is(err, htmac.ErrNotConfigured) {
 			t.Fatalf("expected ErrNotConfigured for empty secret, got %v", err)
+		}
+	})
+}
+
+func TestStripeTimestampTolerance(t *testing.T) {
+	secret := []byte("whsec_stripe_tolerance_test")
+	rawBody := []byte(`{"id":"evt_tol","amount":1000}`)
+	now := time.Unix(1750000000, 0).UTC()
+	tol := 300 * time.Second
+
+	makeStripeHeader := func(ts int64, extraBadV1 bool) map[string][]string {
+		tsStr := strconv.FormatInt(ts, 10)
+		good := goldenHex(string(secret), tsStr+"."+string(rawBody))
+		if extraBadV1 {
+			bad := goldenHex("wrong_secret", tsStr+"."+string(rawBody))
+			return map[string][]string{
+				htmac.HeaderStripe: {fmt.Sprintf("t=%s,v1=%s,v1=%s", tsStr, bad, good)},
+			}
+		}
+		return map[string][]string{
+			htmac.HeaderStripe: {fmt.Sprintf("t=%s,v1=%s", tsStr, good)},
+		}
+	}
+
+	cases := []struct {
+		name string
+		ts   int64
+		opts htmac.VerifyOptions
+		want bool
+	}{
+		{
+			name: "exact_now",
+			ts:   now.Unix(),
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: true,
+		},
+		{
+			name: "past_299s_accepted",
+			ts:   now.Unix() - 299,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: true,
+		},
+		{
+			name: "past_300s_boundary_accepted",
+			ts:   now.Unix() - 300,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: true,
+		},
+		{
+			name: "future_299s_accepted",
+			ts:   now.Unix() + 299,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: true,
+		},
+		{
+			name: "future_300s_boundary_accepted",
+			ts:   now.Unix() + 300,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: true,
+		},
+		{
+			name: "past_301s_rejected",
+			ts:   now.Unix() - 301,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: false,
+		},
+		{
+			name: "future_301s_rejected",
+			ts:   now.Unix() + 301,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: false,
+		},
+		{
+			name: "extreme_far_future_12000000000_rejected",
+			ts:   12000000000,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: false,
+		},
+		{
+			name: "extreme_max_int64_rejected",
+			ts:   math.MaxInt64,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: tol},
+			want: false,
+		},
+		{
+			name: "zero_tolerance_allows_old_timestamp",
+			ts:   1600000000,
+			opts: htmac.VerifyOptions{Now: now, StripeTolerance: 0},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := makeStripeHeader(tc.ts, false)
+			got, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, headers, rawBody, tc.opts)
+			if err != nil {
+				t.Fatalf("VerifyWithOptions error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("ts=%d opts=%+v: got %v, want %v", tc.ts, tc.opts, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("multiple_v1_values_respect_tolerance", func(t *testing.T) {
+		okHeaders := makeStripeHeader(now.Unix()-100, true)
+		if ok, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, okHeaders, rawBody, htmac.VerifyOptions{Now: now, StripeTolerance: tol}); err != nil || !ok {
+			t.Fatalf("expected multi-v1 within tolerance to pass, got ok=%v err=%v", ok, err)
+		}
+		staleHeaders := makeStripeHeader(now.Unix()-301, true)
+		if ok, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, staleHeaders, rawBody, htmac.VerifyOptions{Now: now, StripeTolerance: tol}); err != nil || ok {
+			t.Fatalf("expected multi-v1 outside tolerance to fail, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("invalid_timestamps_rejected_with_tolerance", func(t *testing.T) {
+		for _, badHeader := range []string{
+			"t=notanumber,v1=deadbeef",
+			"t=0,v1=deadbeef",
+			"t=-10,v1=deadbeef",
+			"v1=deadbeef",
+		} {
+			hdrs := map[string][]string{htmac.HeaderStripe: {badHeader}}
+			if ok, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, hdrs, rawBody, htmac.VerifyOptions{Now: now, StripeTolerance: tol}); err != nil || ok {
+				t.Fatalf("bad header %q: got ok=%v err=%v, want false/nil", badHeader, ok, err)
+			}
+		}
+	})
+
+	t.Run("default_now_uses_current_utc_clock", func(t *testing.T) {
+		freshHdrs := makeStripeHeader(time.Now().UTC().Unix(), false)
+		if ok, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, freshHdrs, rawBody, htmac.VerifyOptions{StripeTolerance: tol}); err != nil || !ok {
+			t.Fatalf("expected fresh sig with zero opts.Now to verify, got ok=%v err=%v", ok, err)
+		}
+		oldHdrs := makeStripeHeader(time.Now().UTC().Add(-10*time.Minute).Unix(), false)
+		if ok, err := htmac.VerifyWithOptions(htmac.ProviderStripe, "", secret, oldHdrs, rawBody, htmac.VerifyOptions{StripeTolerance: tol}); err != nil || ok {
+			t.Fatalf("expected 10m-old sig with zero opts.Now to fail, got ok=%v err=%v", ok, err)
 		}
 	})
 }

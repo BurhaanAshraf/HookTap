@@ -62,6 +62,7 @@ export interface Endpoint {
   hmac_provider: HMACProvider;
   hmac_header_name?: string;
   has_hmac_secret: boolean;
+  hmac_enforce: boolean;
   redact_json_paths: string[];
   masked_headers: string[];
   expires_at?: string;
@@ -76,6 +77,7 @@ export interface CreateEndpointPayload {
   hmac_provider?: HMACProvider;
   hmac_header_name?: string;
   hmac_secret?: string;
+  hmac_enforce?: boolean;
 }
 
 export interface UpdateEndpointPayload {
@@ -84,9 +86,12 @@ export interface UpdateEndpointPayload {
   hmac_provider?: HMACProvider;
   hmac_header_name?: string;
   hmac_secret?: string;
+  hmac_enforce?: boolean;
   redact_json_paths?: string[];
   masked_headers?: string[];
 }
+
+export type PatchEndpointInput = UpdateEndpointPayload;
 
 export interface SandboxEndpoint {
   id: string;
@@ -176,13 +181,30 @@ export async function logout(): Promise<void> {
 
 export async function approveDeviceCode(
   userCode: string,
-  name = "cli"
-): Promise<{ status: string; user_code: string }> {
+  tokenName = ""
+): Promise<{ status: string; user_code: string; token_name?: string }> {
+  const payload: { user_code: string; token_name?: string } = { user_code: userCode };
+  if (tokenName.trim() !== "") {
+    payload.token_name = tokenName.trim();
+  }
   const res = await fetch(`${API_BASE_URL}/api/v1/auth/device/approve`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ user_code: userCode, name }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await parseError(res, `HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function denyDeviceCode(
+  userCode: string
+): Promise<{ status: string; user_code: string }> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/auth/device/deny`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_code: userCode }),
   });
   if (!res.ok) throw await parseError(res, `HTTP ${res.status}`);
   return res.json();

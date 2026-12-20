@@ -21,6 +21,7 @@ type CreateEndpointParams struct {
 	HMACProvider        string
 	HMACHeaderName      *string
 	EncryptedHMACSecret []byte
+	HMACEnforce         bool
 	RedactJSONPaths     []string
 	MaskedHeaders       []string
 }
@@ -34,6 +35,7 @@ type UpdateEndpointParams struct {
 	HMACProvider        string
 	HMACHeaderName      *string
 	EncryptedHMACSecret []byte
+	HMACEnforce         bool
 	RedactJSONPaths     []string
 	MaskedHeaders       []string
 }
@@ -42,7 +44,7 @@ type UpdateEndpointParams struct {
 func (r *Repository) ListEndpointsByUser(ctx context.Context, userID string) ([]*Endpoint, error) {
 	const q = `
 		SELECT id, user_id, slug, name, is_sandbox, offline_status_code,
-		       hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		       hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		       redact_json_paths, masked_headers, expires_at, created_at, updated_at
 		FROM endpoints
 		WHERE user_id = $1
@@ -83,18 +85,18 @@ func (r *Repository) CreateEndpoint(ctx context.Context, p CreateEndpointParams)
 	const q = `
 		INSERT INTO endpoints (
 			user_id, slug, name, is_sandbox, offline_status_code,
-			hmac_provider, hmac_header_name, encrypted_hmac_secret,
+			hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 			redact_json_paths, masked_headers
 		)
-		VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9)
+		VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, user_id, slug, name, is_sandbox, offline_status_code,
-		          hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		          hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		          redact_json_paths, masked_headers, expires_at, created_at, updated_at
 	`
 	ep, err := scanEndpoint(r.pool.QueryRow(
 		ctx, q,
 		p.UserID, p.Slug, p.Name, p.OfflineStatusCode,
-		p.HMACProvider, p.HMACHeaderName, p.EncryptedHMACSecret,
+		p.HMACProvider, p.HMACHeaderName, p.EncryptedHMACSecret, p.HMACEnforce,
 		redactJSON, maskedJSON,
 	))
 	if err != nil {
@@ -125,20 +127,21 @@ func (r *Repository) UpdateEndpoint(ctx context.Context, p UpdateEndpointParams)
 		    hmac_provider = $3,
 		    hmac_header_name = $4,
 		    encrypted_hmac_secret = $5,
-		    redact_json_paths = $6,
-		    masked_headers = $7,
+		    hmac_enforce = $6,
+		    redact_json_paths = $7,
+		    masked_headers = $8,
 		    updated_at = now()
-		WHERE id = $8
-		  AND user_id = $9
+		WHERE id = $9
+		  AND user_id = $10
 		  AND is_sandbox = false
 		RETURNING id, user_id, slug, name, is_sandbox, offline_status_code,
-		          hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		          hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		          redact_json_paths, masked_headers, expires_at, created_at, updated_at
 	`
 	ep, err := scanEndpoint(r.pool.QueryRow(
 		ctx, q,
 		p.Name, p.OfflineStatusCode, p.HMACProvider, p.HMACHeaderName,
-		p.EncryptedHMACSecret, redactJSON, maskedJSON, p.ID, p.UserID,
+		p.EncryptedHMACSecret, p.HMACEnforce, redactJSON, maskedJSON, p.ID, p.UserID,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound

@@ -32,6 +32,7 @@ type memSession struct {
 
 type memCLIToken struct {
 	userID    string
+	name      string
 	revokedAt *time.Time
 }
 
@@ -160,7 +161,7 @@ func (s *memStore) CreateDeviceCode(_ context.Context, deviceCodeHash []byte, us
 	return nil
 }
 
-func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userID, _, _ string, tokenHash, issuedTokenEnc []byte) error {
+func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userID, tokenName, _ string, tokenHash, issuedTokenEnc []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	norm := strings.ToUpper(strings.TrimSpace(userCode))
@@ -169,7 +170,22 @@ func (s *memStore) ApproveDeviceCodeWithToken(_ context.Context, userCode, userI
 			dc.status = "approved"
 			dc.userID = userID
 			dc.issuedTokenEnc = append([]byte(nil), issuedTokenEnc...)
-			s.cliTokens[string(tokenHash)] = &memCLIToken{userID: userID}
+			s.cliTokens[string(tokenHash)] = &memCLIToken{userID: userID, name: tokenName}
+			return nil
+		}
+	}
+	return db.ErrDeviceCodeInvalidOrExpired
+}
+
+func (s *memStore) DenyDeviceCode(_ context.Context, userCode, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	norm := strings.ToUpper(strings.TrimSpace(userCode))
+	for _, dc := range s.deviceCodes {
+		if dc.userCode == norm && dc.status == "pending" && time.Now().UTC().Before(dc.expiresAt) {
+			dc.status = "denied"
+			dc.userID = userID
+			dc.issuedTokenEnc = nil
 			return nil
 		}
 	}
@@ -252,6 +268,7 @@ func (s *memStore) CreateEndpoint(_ context.Context, p db.CreateEndpointParams) 
 		HMACProvider:        p.HMACProvider,
 		HMACHeaderName:      p.HMACHeaderName,
 		EncryptedHMACSecret: append([]byte(nil), p.EncryptedHMACSecret...),
+		HMACEnforce:         p.HMACEnforce,
 		RedactJSONPaths:     p.RedactJSONPaths,
 		MaskedHeaders:       p.MaskedHeaders,
 		CreatedAt:           time.Now().UTC(),
@@ -274,6 +291,7 @@ func (s *memStore) UpdateEndpoint(_ context.Context, p db.UpdateEndpointParams) 
 	ep.HMACProvider = p.HMACProvider
 	ep.HMACHeaderName = p.HMACHeaderName
 	ep.EncryptedHMACSecret = append([]byte(nil), p.EncryptedHMACSecret...)
+	ep.HMACEnforce = p.HMACEnforce
 	ep.RedactJSONPaths = p.RedactJSONPaths
 	ep.MaskedHeaders = p.MaskedHeaders
 	ep.UpdatedAt = time.Now().UTC()
@@ -376,6 +394,7 @@ func newTestServer(t *testing.T, appEnv string, devBypass bool, gh *mockGitHubCl
 			authGroup.GET("/me", authHandler.RequireAuth(), authHandler.Me)
 			authGroup.POST("/device/start", authHandler.DeviceStart)
 			authGroup.POST("/device/approve", authHandler.RequireSession(), authHandler.DeviceApprove)
+			authGroup.POST("/device/deny", authHandler.RequireSession(), authHandler.DeviceDeny)
 			authGroup.POST("/device/poll", authHandler.DevicePoll)
 			if appEnv == "test" && devBypass {
 				authGroup.POST("/dev-login", authHandler.DevLogin)
@@ -808,4 +827,72 @@ func TestGitHubOAuthCSRFNextRedirectAndCookieExpiry(t *testing.T) {
 	if got := evilCbRec.Header().Get("Location"); got != "http://localhost:3000/dashboard" {
 		t.Fatalf("expected sanitized redirect to /dashboard, got %q", got)
 	}
+}
+
+func TestAuthCookiesAreHostOnly(t *testing.T) {
+	gh := &mockGitHubClient{user: &auth.GitHubUser{ID: 7777, Login: "hostonly", AvatarURL: "https://avatars.githubusercontent.com/u/7777"}}
+	r, _, _ := newTestServer(t, "test", true, gh)
+
+	assertHostOnly := func(t *testing.T, label string, rec *httptest.ResponseRecorder, expectedNames ...string) {
+		t.Helper()
+		for _, raw := range rec.Header().Values("Set-Cookie") {
+			if strings.Contains(strings.ToLower(raw), "domain=") {
+				t.Errorf("%s: Set-Cookie must not include Domain attribute (got %q)", label, raw)
+			}
+		}
+		seen := make(map[string]bool)
+		for _, c := range rec.Result().Cookies() {
+			seen[c.Name] = true
+			if c.Domain != "" {
+				t.Errorf("%s: cookie %q Domain = %q, want empty (host-only)", label, c.Name, c.Domain)
+			}
+		}
+		for _, name := range expectedNames {
+			if !seen[name] {
+				t.Errorf("%s: expected cookie %q to be set", label, name)
+			}
+		}
+	}
+
+	// 1. OAuth login sets host-only ht_oauth_state cookie
+	loginRec := httptest.NewRecorder()
+	r.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("github/login expected 302, got %d", loginRec.Code)
+	}
+	assertHostOnly(t, "github/login", loginRec, auth.OAuthStateCookieName)
+
+	loc, _ := url.Parse(loginRec.Header().Get("Location"))
+	var stateCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == auth.OAuthStateCookieName {
+			stateCookie = c
+		}
+	}
+
+	// 2. OAuth callback sets host-only ht_session and clears host-only ht_oauth_state
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=ok&state="+loc.Query().Get("state"), nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	r.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("github/callback expected 302, got %d", cbRec.Code)
+	}
+	assertHostOnly(t, "github/callback", cbRec, auth.SessionCookieName, auth.OAuthStateCookieName)
+
+	// 3. Dev-login sets host-only ht_session cookie
+	sessionCookie := devLoginCookie(t, r, 7778, "devhostonly")
+	if sessionCookie.Domain != "" {
+		t.Fatalf("dev-login cookie Domain = %q, want empty", sessionCookie.Domain)
+	}
+
+	// 4. Logout clears host-only ht_session cookie
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	r.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("logout expected 200, got %d", logoutRec.Code)
+	}
+	assertHostOnly(t, "logout", logoutRec, auth.SessionCookieName)
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/hooktap/hooktap/services/server/internal/handler"
 	"github.com/hooktap/hooktap/services/server/internal/ingress"
 	"github.com/hooktap/hooktap/services/server/internal/jobs"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 	"github.com/hooktap/hooktap/services/server/internal/sse"
 	"github.com/hooktap/hooktap/services/server/internal/tunnel"
 )
@@ -70,7 +71,7 @@ func main() {
 	}
 
 	repo := db.NewRepository(pool)
-	rateLimiter := ingress.NewRedisRateLimiter(rdb)
+	rateLimiter := ratelimit.NewRedisRateLimiter(rdb)
 	publisher := ingress.NewRedisEventPublisher(rdb)
 	ghClient := auth.NewHTTPGitHubClient(cfg.GitHubClientID, cfg.GitHubClientSecret)
 
@@ -82,6 +83,7 @@ func main() {
 	tunnelHub := tunnel.NewHub(repo, repo, presenceStore, tunnel.HubOptions{
 		ForwardTimeout: time.Duration(cfg.ForwardTimeoutMS) * time.Millisecond,
 		MaxBodyBytes:   cfg.MaxBodyBytes,
+		OriginPatterns: tunnel.OriginPatternsFromURLs(cfg.WebOrigin),
 		OnConnect: func(endpointID string) {
 			if drainer != nil {
 				drainer.Trigger(endpointID)
@@ -91,17 +93,25 @@ func main() {
 	drainer = tunnel.NewDrainer(tunnelHub, bufferStore, repo, publisher, tunnel.DrainerOptions{})
 
 	authHandler := auth.NewHandler(repo, cipher, ghClient, auth.Options{
-		AppEnv:            cfg.AppEnv,
-		WebOrigin:         cfg.WebOrigin,
-		SessionSecret:     cfg.SessionSecret,
-		GitHubClientID:    cfg.GitHubClientID,
-		GitHubCallbackURL: cfg.GitHubCallbackURL,
-		DevLoginBypass:    cfg.DevLoginBypass,
-	})
+		AppEnv:                       cfg.AppEnv,
+		WebOrigin:                    cfg.WebOrigin,
+		SessionSecret:                cfg.SessionSecret,
+		GitHubClientID:               cfg.GitHubClientID,
+		GitHubCallbackURL:            cfg.GitHubCallbackURL,
+		DevLoginBypass:               cfg.DevLoginBypass,
+		DeviceStartRateLimitPerHr:    cfg.DeviceStartRateLimitPerHr,
+		DevicePollRateLimitPerMin:    cfg.DevicePollRateLimitPerMin,
+		DeviceApproveRateLimitPerMin: cfg.DeviceApproveRateLimitPerMin,
+		DeviceApproveMaxFailures:     cfg.DeviceApproveMaxFailures,
+		DeviceApproveLockoutWindow:   time.Duration(cfg.DeviceApproveLockoutSec) * time.Second,
+	}).WithRateLimiter(rateLimiter)
 	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays).
 		WithTunnelForwarder(tunnelHub, repo).
 		WithOfflineBuffer(bufferStore).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithIngressHostGuard(cfg.IngressPublicDomain, cfg.WildcardIngressDomain).
+		WithIngressLimits(cfg.IngressRateLimitPerEndpointPerMin, cfg.IngressRateLimitPerIPPerMin, cfg.MaxEventsPerEndpointPerDay).
+		WithStripeTimestampTolerance(time.Duration(cfg.StripeTimestampToleranceSec) * time.Second)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).
@@ -165,6 +175,7 @@ func main() {
 			authGroup.GET("/me", authHandler.RequireAuth(), authHandler.Me)
 			authGroup.POST("/device/start", authHandler.DeviceStart)
 			authGroup.POST("/device/approve", jsonBodyLimit, authHandler.RequireSession(), authHandler.DeviceApprove)
+			authGroup.POST("/device/deny", jsonBodyLimit, authHandler.RequireSession(), authHandler.DeviceDeny)
 			authGroup.POST("/device/poll", jsonBodyLimit, authHandler.DevicePoll)
 			if cfg.AppEnv == "test" && cfg.DevLoginBypass {
 				authGroup.POST("/dev-login", jsonBodyLimit, authHandler.DevLogin)

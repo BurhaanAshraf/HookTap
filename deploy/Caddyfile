@@ -1,4 +1,6 @@
 # HookTap single-VM production reverse proxy (same-origin HTTPS via automatic Let's Encrypt).
+# For full origin separation between the app UI/cookies and untrusted /in/* passthrough responses,
+# use deploy/Caddyfile.split-origin (via CADDYFILE=./deploy/Caddyfile.split-origin).
 # Required env: HOOKTAP_DOMAIN (e.g. hooktap.duckdns.org)
 # Optional env: ACME_EMAIL (Let's Encrypt renewal notices; omitted automatically when empty)
 {
@@ -7,10 +9,11 @@
 
 {$HOOKTAP_DOMAIN} {
 	# Baseline security headers that stay compatible with Next.js hydration and SSE streams.
+	# ?Referrer-Policy preserves the Go server's stricter "no-referrer" header on /in/* responses.
 	header {
 		-Server
 		X-Content-Type-Options "nosniff"
-		Referrer-Policy "strict-origin-when-cross-origin"
+		?Referrer-Policy "strict-origin-when-cross-origin"
 		X-Frame-Options "DENY"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		Strict-Transport-Security "max-age=31536000"

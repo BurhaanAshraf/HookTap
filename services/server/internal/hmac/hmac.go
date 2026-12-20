@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,11 +31,24 @@ var (
 	ErrMissingHeaderName   = errors.New("hmac: generic provider requires hmac_header_name")
 )
 
+// VerifyOptions configures optional verification checks such as Stripe timestamp tolerance.
+type VerifyOptions struct {
+	Now             time.Time
+	StripeTolerance time.Duration
+}
+
 // Verify checks the cryptographic HMAC-SHA256 signature in headers against exact rawBody bytes
 // in constant time. Never mutates headers or re-encodes rawBody.
+// Uses zero StripeTimestampTolerance so older stored/replayed events continue verifying.
 // Returns (false, ErrNotConfigured) if provider == "none" or secret is empty, or
 // (false, ErrMissingHeaderName) if provider == "generic" with an empty headerName.
 func Verify(provider, headerName string, secret []byte, headers map[string][]string, rawBody []byte) (bool, error) {
+	return VerifyWithOptions(provider, headerName, secret, headers, rawBody, VerifyOptions{})
+}
+
+// VerifyWithOptions checks the cryptographic HMAC-SHA256 signature in headers against exact rawBody bytes
+// in constant time with configurable verification options (e.g., Stripe timestamp tolerance on live ingress).
+func VerifyWithOptions(provider, headerName string, secret []byte, headers map[string][]string, rawBody []byte, opts VerifyOptions) (bool, error) {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if p == "" || p == ProviderNone || len(secret) == 0 {
 		return false, ErrNotConfigured
@@ -47,7 +61,7 @@ func Verify(provider, headerName string, secret []byte, headers map[string][]str
 
 	case ProviderStripe:
 		sig := firstHeaderValue(headers, HeaderStripe)
-		return verifyStripeSignature(secret, rawBody, sig), nil
+		return verifyStripeSignature(secret, rawBody, sig, opts), nil
 
 	case ProviderRazorpay:
 		sig := firstHeaderValue(headers, HeaderRazorpay)
@@ -142,7 +156,7 @@ func verifyRawHexSHA256(secret, rawBody []byte, hexSig string) bool {
 	return hmac.Equal(sigBytes, expected)
 }
 
-func verifyStripeSignature(secret, rawBody []byte, headerVal string) bool {
+func verifyStripeSignature(secret, rawBody []byte, headerVal string, opts VerifyOptions) bool {
 	trimmed := strings.TrimSpace(headerVal)
 	if trimmed == "" {
 		return false
@@ -179,6 +193,28 @@ func verifyStripeSignature(secret, rawBody []byte, headerVal string) bool {
 	tsVal, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil || tsVal <= 0 {
 		return false
+	}
+
+	if opts.StripeTolerance > 0 {
+		now := opts.Now
+		if now.IsZero() {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
+		}
+		// Overflow-safe Unix-second bounds (avoids time.Sub saturation to math.MinInt64).
+		nowSec := now.Unix()
+		minAllowed := now.Add(-opts.StripeTolerance).Unix()
+		if minAllowed > nowSec {
+			minAllowed = math.MinInt64
+		}
+		maxAllowed := now.Add(opts.StripeTolerance).Unix()
+		if maxAllowed < nowSec {
+			maxAllowed = math.MaxInt64
+		}
+		if tsVal < minAllowed || tsVal > maxAllowed {
+			return false
+		}
 	}
 
 	expected := computeStripeMAC(secret, timestamp, rawBody)

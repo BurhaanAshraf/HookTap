@@ -10,8 +10,10 @@ import {
   type UpdateEndpointPayload,
 } from "@/lib/api";
 import { prettyPrintIfJSON } from "@/lib/diff";
+import { canEnableHmacEnforce, resolveEffectiveHmacSecret } from "@/lib/hmac-enforce";
 import CurlBox from "./CurlBox";
 import DiffViewer from "./DiffViewer";
+import HmacEnforceToggle from "./HmacEnforceToggle";
 
 export type InspectorTab = "request" | "attempts" | "settings";
 
@@ -138,11 +140,19 @@ function SettingsForm({
   const [hmacHeaderName, setHmacHeaderName] = useState(endpoint.hmac_header_name ?? "");
   const [hmacSecret, setHmacSecret] = useState("");
   const [clearSecret, setClearSecret] = useState(false);
+  const [hmacEnforce, setHmacEnforce] = useState(endpoint.hmac_enforce);
   const [maskedText, setMaskedText] = useState(endpoint.masked_headers.join(", "));
   const [redactText, setRedactText] = useState(endpoint.redact_json_paths.join("\n"));
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const hasEffectiveSecret = resolveEffectiveHmacSecret(
+    endpoint.has_hmac_secret,
+    hmacSecret,
+    clearSecret
+  );
+  const effectiveEnforce = canEnableHmacEnforce(hmacProvider, hasEffectiveSecret) && hmacEnforce;
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -155,6 +165,7 @@ function SettingsForm({
         offline_status_code: offlineCode,
         hmac_provider: hmacProvider,
         hmac_header_name: hmacProvider === "generic" ? hmacHeaderName.trim() : "",
+        hmac_enforce: effectiveEnforce,
         masked_headers: maskedText
           .split(/[,\n]/)
           .map((s) => s.trim())
@@ -212,7 +223,13 @@ function SettingsForm({
           <label className="mb-1 block font-medium text-zinc-400">HMAC Provider</label>
           <select
             value={hmacProvider}
-            onChange={(e) => setHmacProvider(e.target.value as HMACProvider)}
+            onChange={(e) => {
+              const nextProvider = e.target.value as HMACProvider;
+              setHmacProvider(nextProvider);
+              if (nextProvider === "none") {
+                setHmacEnforce(false);
+              }
+            }}
             className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
           >
             <option value="none">None</option>
@@ -250,7 +267,10 @@ function SettingsForm({
                   checked={clearSecret}
                   onChange={(e) => {
                     setClearSecret(e.target.checked);
-                    if (e.target.checked) setHmacSecret("");
+                    if (e.target.checked) {
+                      setHmacSecret("");
+                      setHmacEnforce(false);
+                    }
                   }}
                   className="accent-rose-500"
                 />
@@ -262,7 +282,13 @@ function SettingsForm({
             type="password"
             disabled={clearSecret}
             value={hmacSecret}
-            onChange={(e) => setHmacSecret(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setHmacSecret(nextVal);
+              if (!resolveEffectiveHmacSecret(endpoint.has_hmac_secret, nextVal, clearSecret)) {
+                setHmacEnforce(false);
+              }
+            }}
             placeholder={
               endpoint.has_hmac_secret
                 ? "Leave blank to keep existing secret, or paste new secret to rotate"
@@ -272,6 +298,13 @@ function SettingsForm({
           />
         </div>
       )}
+
+      <HmacEnforceToggle
+        provider={hmacProvider}
+        hasEffectiveSecret={hasEffectiveSecret}
+        enforced={hmacEnforce}
+        onChange={setHmacEnforce}
+      />
 
       <div>
         <label className="mb-1 block font-medium text-zinc-400">
@@ -488,15 +521,20 @@ export default function EventDetail({
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   Headers ({Object.keys(event.headers).length})
                 </h3>
-                {event.masked_headers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={onToggleUnmask}
-                    className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                  >
-                    {unmaskHeaders ? "Mask sensitive headers" : "Reveal masked headers"}
-                  </button>
-                )}
+                {event.masked_headers.length > 0 &&
+                  (endpoint.is_sandbox ? (
+                    <span className="text-[11px] text-amber-300/80">
+                      Sensitive headers permanently masked at ingress
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onToggleUnmask}
+                      className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      {unmaskHeaders ? "Mask sensitive headers" : "Reveal masked headers"}
+                    </button>
+                  ))}
               </div>
               <div className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
                 <table className="w-full text-left font-mono text-xs">
@@ -509,7 +547,7 @@ export default function EventDetail({
                           <tr key={k}>
                             <td className="w-1/3 px-3 py-2 align-top text-zinc-400">{k}</td>
                             <td className="break-all px-3 py-2 text-zinc-200">
-                              {sensitive && !unmaskHeaders ? (
+                              {sensitive && (endpoint.is_sandbox || !unmaskHeaders) ? (
                                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
                                   [MASKED]
                                 </span>

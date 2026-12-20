@@ -236,6 +236,13 @@ func TestReplayEditAndResignStripeAndListAttempts(t *testing.T) {
 	if err != nil || !okSig {
 		t.Fatalf("expected re-signed Stripe-Signature to verify against edited bytes, got ok=%v err=%v headers=%v", okSig, err, fwd.lastReq.Headers)
 	}
+	okStrict, err := htmac.VerifyWithOptions("stripe", "", stripeSecret, fwd.lastReq.Headers, editedBytes, htmac.VerifyOptions{
+		Now:             fixedNow,
+		StripeTolerance: 5 * time.Minute,
+	})
+	if err != nil || !okStrict {
+		t.Fatalf("expected re-signed Stripe-Signature to verify with strict 5m tolerance at fresh clock, got ok=%v err=%v", okStrict, err)
+	}
 
 	// 4. Offline tunnel -> 409 TUNNEL_OFFLINE.
 	fwd.online = false

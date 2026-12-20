@@ -125,13 +125,18 @@ func (h *EventsHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	unmask := strings.EqualFold(strings.TrimSpace(c.Query("unmask")), "true")
+	// Sandbox endpoints permanently mask sensitive headers and never permit ?unmask=true.
+	unmask := !ep.IsSandbox && strings.EqualFold(strings.TrimSpace(c.Query("unmask")), "true")
 	if unmask {
 		c.Header("Cache-Control", "no-store")
 	}
 
-	maskedSet := make(map[string]struct{}, len(ep.MaskedHeaders))
-	for _, hName := range ep.MaskedHeaders {
+	maskedNames := ep.MaskedHeaders
+	if ep.IsSandbox && len(maskedNames) == 0 {
+		maskedNames = []string{"authorization", "cookie", "x-api-key"}
+	}
+	maskedSet := make(map[string]struct{}, len(maskedNames))
+	for _, hName := range maskedNames {
 		maskedSet[strings.ToLower(strings.TrimSpace(hName))] = struct{}{}
 	}
 

@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/hooktap/hooktap/services/server/internal/crypto"
+	"github.com/hooktap/hooktap/services/server/internal/ratelimit"
 )
 
 const (
@@ -25,31 +26,62 @@ const (
 
 // Options configures the auth Handler.
 type Options struct {
-	AppEnv            string
-	WebOrigin         string
-	SessionSecret     string
-	GitHubClientID    string
-	GitHubCallbackURL string
-	DevLoginBypass    bool
+	AppEnv                       string
+	WebOrigin                    string
+	SessionSecret                string
+	GitHubClientID               string
+	GitHubCallbackURL            string
+	DevLoginBypass               bool
+	DeviceStartRateLimitPerHr    int
+	DevicePollRateLimitPerMin    int
+	DevicePollMinInterval        time.Duration
+	DeviceApproveRateLimitPerMin int
+	DeviceApproveMaxFailures     int
+	DeviceApproveLockoutWindow   time.Duration
 }
 
 // Handler serves GitHub OAuth, session management, and CLI Device Code endpoints.
 type Handler struct {
-	store  Store
-	cipher *crypto.Cipher
-	github GitHubClient
-	opts   Options
+	store   Store
+	cipher  *crypto.Cipher
+	github  GitHubClient
+	limiter ratelimit.RateLimiter
+	opts    Options
 }
 
 // NewHandler creates an auth Handler.
 func NewHandler(store Store, cipher *crypto.Cipher, githubClient GitHubClient, opts Options) *Handler {
 	opts.WebOrigin = strings.TrimRight(opts.WebOrigin, "/")
+	if opts.DeviceStartRateLimitPerHr <= 0 {
+		opts.DeviceStartRateLimitPerHr = defaultDeviceStartLimitPerHr
+	}
+	if opts.DevicePollRateLimitPerMin <= 0 {
+		opts.DevicePollRateLimitPerMin = defaultDevicePollLimitPerMin
+	}
+	if opts.DevicePollMinInterval <= 0 {
+		opts.DevicePollMinInterval = defaultDevicePollMinInterval
+	}
+	if opts.DeviceApproveRateLimitPerMin <= 0 {
+		opts.DeviceApproveRateLimitPerMin = defaultDeviceApproveLimitPerMin
+	}
+	if opts.DeviceApproveMaxFailures <= 0 {
+		opts.DeviceApproveMaxFailures = defaultDeviceApproveMaxFailures
+	}
+	if opts.DeviceApproveLockoutWindow <= 0 {
+		opts.DeviceApproveLockoutWindow = defaultDeviceApproveLockoutWindow
+	}
 	return &Handler{
 		store:  store,
 		cipher: cipher,
 		github: githubClient,
 		opts:   opts,
 	}
+}
+
+// WithRateLimiter attaches a RateLimiter used for fail-closed device-code auth throttling and lockouts.
+func (h *Handler) WithRateLimiter(limiter ratelimit.RateLimiter) *Handler {
+	h.limiter = limiter
+	return h
 }
 
 // GitHubLogin handles GET /api/v1/auth/github/login.
@@ -207,6 +239,8 @@ func (h *Handler) issueSessionCookie(c *gin.Context, userID string) error {
 	return nil
 }
 
+// setCookie writes a host-only cookie (Domain is intentionally left empty so session and
+// OAuth state cookies are never shared across sibling/ingress subdomains).
 func (h *Handler) setCookie(c *gin.Context, name, value string, maxAge int) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     name,
@@ -219,6 +253,7 @@ func (h *Handler) setCookie(c *gin.Context, name, value string, maxAge int) {
 	})
 }
 
+// clearCookie expires a host-only cookie (Domain intentionally omitted to match setCookie).
 func (h *Handler) clearCookie(c *gin.Context, name string) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     name,
