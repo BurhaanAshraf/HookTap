@@ -40,8 +40,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       MIGRATIONS_DIR: /app/migrations
+      # Local development defaults ONLY; rejected on non-local origins or outside development/test.
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
       SESSION_SECRET: ${SESSION_SECRET:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      ALLOW_INSECURE_DEFAULT_KEYS: ${ALLOW_INSECURE_DEFAULT_KEYS:-false}
       MAX_BODY_BYTES: ${MAX_BODY_BYTES:-2097152}
       FORWARD_TIMEOUT_MS: ${FORWARD_TIMEOUT_MS:-25000}
       BUFFER_MAX_EVENTS: ${BUFFER_MAX_EVENTS:-500}

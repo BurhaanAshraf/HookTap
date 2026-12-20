@@ -185,8 +185,9 @@ All variables are loaded in [`services/server/internal/config/config.go`](servic
 | `TRUSTED_PROXIES` | *(empty / `nil`)* | Optional comma-separated proxy CIDRs; `nil` ignores spoofed `X-Forwarded-For` headers. |
 | `DATABASE_URL` | `postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable` | PostgreSQL connection string (`pgxpool`). |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis URL for presence, offline buffers, rate limits, SSE Pub/Sub, and local job queues. |
-| `ENCRYPTION_KEY` | dev 32-byte hex | **Required in `production`** (64 hex chars / 32 bytes for AES-256-GCM). |
-| `SESSION_SECRET` | dev default | **Required in `production`** (non-default, `>= 32` bytes; signs `ht_oauth_state`). |
+| `ENCRYPTION_KEY` | dev 32-byte hex | **Required non-default outside `development`/`test` and on any non-local origin** (64 hex chars / 32 bytes for AES-256-GCM; generate with `openssl rand -hex 32`). |
+| `SESSION_SECRET` | dev default | **Required non-default in `production` (`>= 32` bytes) and on any non-local origin**; signs `ht_oauth_state`. |
+| `ALLOW_INSECURE_DEFAULT_KEYS` | `false` | Escape hatch (`true`) allowing default dev keys on non-local hosts or non-prod envs with a loud warning; never bypasses `APP_ENV=production`. |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | *(empty)* | GitHub OAuth app credentials; callback defaults to `<WEB_ORIGIN>/api/v1/auth/github/callback` when `INGRESS_PUBLIC_DOMAIN` is set, otherwise `<INGRESS_BASE_URL>/api/v1/auth/github/callback`. |
 | `MAX_BODY_BYTES` | `2097152` | Max user webhook payload size (`2 MiB`; sandboxes are fixed at `100 KiB`). |
 | `FORWARD_TIMEOUT_MS` | `25000` | Per-request timeout (`ms`) waiting for localhost tunnel response (`504` on expiry). |
@@ -194,7 +195,7 @@ All variables are loaded in [`services/server/internal/config/config.go`](servic
 | `EVENT_RETENTION_DAYS` | `7` | Retention window for captured user events (swept every `15m` or via `/internal/jobs/retention`). |
 | `DISPATCHER` | `redis` | `redis` (in-process worker) or `scheduler` (external REST scheduler). |
 | `SCHEDULER_API_URL` / `SCHEDULER_API_KEY` / `SERVER_PUBLIC_URL` | *(empty)* / `http://server:8080` | **Required in `production`** when `DISPATCHER=scheduler` (non-prod logs warning and falls back to `redis`). |
-| `SCHEDULER_WEBHOOK_SECRET` | `dev-webhook-secret` | **Required non-default in `production`**; authenticates `POST /internal/jobs/*`. |
+| `SCHEDULER_WEBHOOK_SECRET` | `dev-webhook-secret` | **Required non-default in `production` and on any non-local origin**; authenticates `POST /internal/jobs/*`. |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | Build-time Docker arg (`web.build.args`) inlined into the Next.js client bundle. |
 | `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `SERVER_HOST_PORT`, `WEB_HOST_PORT` | `5432`, `6379`, `8080`, `3000` | Optional host port overrides in `docker-compose.yml`. |
 

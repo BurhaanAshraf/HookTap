@@ -30,8 +30,9 @@ type Config struct {
 	RedisURL      string
 	MigrationsDir string
 
-	EncryptionKey []byte
-	SessionSecret string
+	EncryptionKey            []byte
+	SessionSecret            string
+	AllowInsecureDefaultKeys bool
 
 	GitHubClientID     string
 	GitHubClientSecret string
@@ -56,14 +57,20 @@ type Config struct {
 
 // Load reads configuration from environment variables with development defaults.
 func Load() (*Config, error) {
-	appEnv := getEnv("APP_ENV", "development")
+	appEnv := strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "development")))
+	allowInsecureDefaults := strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_INSECURE_DEFAULT_KEYS")), "true")
 
-	encKeyHex := os.Getenv("ENCRYPTION_KEY")
+	encKeyRaw := os.Getenv("ENCRYPTION_KEY")
+	encKeyIsDefault := encKeyRaw == "" || strings.EqualFold(encKeyRaw, defaultDevEncryptionKey)
+	encKeyHex := encKeyRaw
 	if encKeyHex == "" {
 		if appEnv == "production" {
 			return nil, fmt.Errorf("ENCRYPTION_KEY is required in production")
 		}
 		encKeyHex = defaultDevEncryptionKey
+	}
+	if appEnv == "production" && encKeyIsDefault {
+		return nil, fmt.Errorf("ENCRYPTION_KEY must be set to a non-default 32-byte hex key in production")
 	}
 	encKey, err := hex.DecodeString(encKeyHex)
 	if err != nil {
@@ -116,6 +123,7 @@ func Load() (*Config, error) {
 		MigrationsDir:                     getEnv("MIGRATIONS_DIR", "migrations"),
 		EncryptionKey:                     encKey,
 		SessionSecret:                     getEnv("SESSION_SECRET", defaultDevSessionSecret),
+		AllowInsecureDefaultKeys:          allowInsecureDefaults,
 		GitHubClientID:                    os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret:                os.Getenv("GITHUB_CLIENT_SECRET"),
 		GitHubCallbackURL:                 githubCallbackURL,
@@ -150,7 +158,116 @@ func Load() (*Config, error) {
 		}
 	}
 
+	var defaultSecretVars []string
+	if encKeyIsDefault {
+		defaultSecretVars = append(defaultSecretVars, "ENCRYPTION_KEY")
+	}
+	if cfg.SessionSecret == defaultDevSessionSecret {
+		defaultSecretVars = append(defaultSecretVars, "SESSION_SECRET")
+	}
+	if cfg.SchedulerWebhookSecret == defaultDevWebhookSecret {
+		defaultSecretVars = append(defaultSecretVars, "SCHEDULER_WEBHOOK_SECRET")
+	}
+
+	warnedInsecure := false
+	if encKeyIsDefault && appEnv != "development" && appEnv != "test" {
+		if !allowInsecureDefaults {
+			return nil, fmt.Errorf("ENCRYPTION_KEY must be set to a non-default 32-byte hex key when APP_ENV=%q (only development and test allow the default key)", appEnv)
+		}
+		log.Printf("WARNING: ALLOW_INSECURE_DEFAULT_KEYS=true — running with publicly known default ENCRYPTION_KEY under APP_ENV=%q. Replace ENCRYPTION_KEY immediately!", appEnv)
+		warnedInsecure = true
+	}
+
+	if len(defaultSecretVars) > 0 {
+		if nonLocalVar, nonLocalHost, ok := firstNonLocalOrigin(cfg); ok {
+			if !allowInsecureDefaults {
+				return nil, fmt.Errorf("refusing to start with publicly known default secret(s) [%s] while %s points to non-local host %q; generate unique secrets or set ALLOW_INSECURE_DEFAULT_KEYS=true only for local testing", strings.Join(defaultSecretVars, ", "), nonLocalVar, nonLocalHost)
+			}
+			log.Printf("WARNING: ALLOW_INSECURE_DEFAULT_KEYS=true — running with publicly known default secret(s) [%s] on non-local host (%s=%q). Replace default keys immediately!", strings.Join(defaultSecretVars, ", "), nonLocalVar, nonLocalHost)
+			warnedInsecure = true
+		} else if appEnv == "development" && !warnedInsecure {
+			log.Printf("WARNING: using well-known development default secret(s) [%s] on local origins; replace before exposing publicly.", strings.Join(defaultSecretVars, ", "))
+		}
+	}
+
 	return cfg, nil
+}
+
+func firstNonLocalOrigin(cfg *Config) (envVar string, host string, found bool) {
+	checks := []struct {
+		name string
+		raw  string
+	}{
+		{"WEB_ORIGIN", cfg.WebOrigin},
+		{"INGRESS_BASE_URL", cfg.IngressBaseURL},
+		{"GITHUB_CALLBACK_URL", cfg.GitHubCallbackURL},
+		{"INGRESS_PUBLIC_DOMAIN", cfg.IngressPublicDomain},
+	}
+	for _, chk := range checks {
+		trimmed := strings.TrimSpace(chk.raw)
+		if trimmed == "" {
+			continue
+		}
+		h := extractHost(trimmed)
+		if !isLocalHost(h) {
+			if h == "" {
+				h = trimmed
+			}
+			return chk.name, h, true
+		}
+	}
+	return "", "", false
+}
+
+func extractHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	parseTarget := s
+	if !strings.Contains(parseTarget, "://") {
+		parseTarget = "http://" + parseTarget
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+}
+
+// isLocalHost returns true ONLY for localhost, 127.0.0.1, ::1, *.localhost,
+// or a single-label Docker service name (no dots, not an IP literal).
+func isLocalHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	switch h {
+	case "":
+		return false
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	if strings.HasSuffix(h, ".localhost") && len(h) > len(".localhost") && !strings.HasPrefix(h, ".") {
+		return true
+	}
+	return isSingleLabelDockerHost(h)
+}
+
+func isSingleLabelDockerHost(host string) bool {
+	if len(host) == 0 || len(host) > 63 || strings.ContainsAny(host, ".:") {
+		return false
+	}
+	hasAlpha := false
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasAlpha = true
+		case c >= '0' && c <= '9':
+		case (c == '-' || c == '_') && i > 0 && i < len(host)-1:
+		default:
+			return false
+		}
+	}
+	return hasAlpha
 }
 
 func normalizeIngressDomain(raw string) (string, error) {

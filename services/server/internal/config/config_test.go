@@ -158,6 +158,9 @@ func TestIngressPublicDomainAndOAuthCallbackDecoupling(t *testing.T) {
 
 	t.Run("preserves_explicit_ingress_base_url_and_legacy_dev_oauth_default", func(t *testing.T) {
 		t.Setenv("APP_ENV", "development")
+		t.Setenv("ENCRYPTION_KEY", validEncKey)
+		t.Setenv("SESSION_SECRET", validSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", validHook)
 		t.Setenv("WEB_ORIGIN", "http://localhost:3000")
 		t.Setenv("INGRESS_PUBLIC_DOMAIN", "")
 		t.Setenv("INGRESS_BASE_URL", "http://localhost:8080")
@@ -334,5 +337,224 @@ func TestStripeTimestampToleranceConfig(t *testing.T) {
 				t.Fatalf("Load(%q): got %d, want 300", bad, cfg.StripeTimestampToleranceSec)
 			}
 		}
+	})
+}
+
+func TestDefaultKeyProtectionOutsideProduction(t *testing.T) {
+	customEncKey := "1111111111111111111111111111111111111111111111111111111111111111"
+	customSess := "custom-session-secret-that-is-at-least-32-chars-long"
+	customHook := "custom-scheduler-webhook-secret-strong"
+
+	setCleanLocalEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("ALLOW_INSECURE_DEFAULT_KEYS", "")
+		t.Setenv("ENCRYPTION_KEY", "")
+		t.Setenv("SESSION_SECRET", "")
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", "")
+		t.Setenv("WEB_ORIGIN", "http://localhost:3000")
+		t.Setenv("INGRESS_BASE_URL", "http://localhost:8080")
+		t.Setenv("GITHUB_CALLBACK_URL", "")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "")
+	}
+
+	assertNoSecretInString := func(t *testing.T, s string) {
+		t.Helper()
+		for _, sec := range []string{
+			defaultDevEncryptionKey,
+			defaultDevSessionSecret,
+			defaultDevWebhookSecret,
+			customEncKey,
+			customSess,
+			customHook,
+		} {
+			if strings.Contains(strings.ToLower(s), strings.ToLower(sec)) {
+				t.Fatalf("secret value leaked into error/log string: %q", s)
+			}
+		}
+	}
+
+	t.Run("defaults_allowed_on_local_hosts_with_dev_warning", func(t *testing.T) {
+		localCases := []struct {
+			name        string
+			webOrigin   string
+			ingressBase string
+			callbackURL string
+			pubDomain   string
+		}{
+			{"localhost", "http://localhost:3000", "http://localhost:8080", "http://localhost:8080/api/v1/auth/github/callback", ""},
+			{"ipv4_loopback", "http://127.0.0.1:3000", "http://127.0.0.1:8080", "http://127.0.0.1:8080/cb", ""},
+			{"ipv6_loopback", "http://[::1]:3000", "http://[::1]:8080", "http://[::1]:8080/cb", ""},
+			{"sub_localhost", "http://app.localhost:3000", "http://in.localhost:8080", "", "in.localhost"},
+			{"docker_single_label", "http://web:3000", "http://server:8080", "http://hooktap-server:8080/cb", "ingress"},
+		}
+		for _, tc := range localCases {
+			t.Run(tc.name, func(t *testing.T) {
+				origOut := log.Writer()
+				t.Cleanup(func() { log.SetOutput(origOut) })
+				var logBuf bytes.Buffer
+				log.SetOutput(&logBuf)
+
+				setCleanLocalEnv(t)
+				t.Setenv("WEB_ORIGIN", tc.webOrigin)
+				t.Setenv("INGRESS_BASE_URL", tc.ingressBase)
+				t.Setenv("GITHUB_CALLBACK_URL", tc.callbackURL)
+				t.Setenv("INGRESS_PUBLIC_DOMAIN", tc.pubDomain)
+
+				if _, err := Load(); err != nil {
+					t.Fatalf("expected local host %s with defaults to succeed, got: %v", tc.name, err)
+				}
+				if !strings.Contains(logBuf.String(), "WARNING:") || !strings.Contains(logBuf.String(), "ENCRYPTION_KEY") {
+					t.Fatalf("expected concise dev warning when using default secrets on local origins, got: %q", logBuf.String())
+				}
+				assertNoSecretInString(t, logBuf.String())
+			})
+		}
+	})
+
+	t.Run("defaults_rejected_on_non_local_origins_across_all_4_vars_and_3_secrets", func(t *testing.T) {
+		urlCases := []struct {
+			envVar string
+			value  string
+		}{
+			{"WEB_ORIGIN", "https://hooktap.example.com"},
+			{"INGRESS_BASE_URL", "https://hooktap.example.com"},
+			{"GITHUB_CALLBACK_URL", "https://hooktap.example.com/api/v1/auth/github/callback"},
+			{"INGRESS_PUBLIC_DOMAIN", "hooktap.example.com"},
+		}
+		secretCases := []struct {
+			secretVar string
+			encKey    string
+			sessSec   string
+			hookSec   string
+		}{
+			{"ENCRYPTION_KEY", defaultDevEncryptionKey, customSess, customHook},
+			{"ENCRYPTION_KEY", strings.ToUpper(defaultDevEncryptionKey), customSess, customHook},
+			{"SESSION_SECRET", customEncKey, defaultDevSessionSecret, customHook},
+			{"SCHEDULER_WEBHOOK_SECRET", customEncKey, customSess, defaultDevWebhookSecret},
+		}
+
+		for _, uc := range urlCases {
+			for _, sc := range secretCases {
+				name := uc.envVar + "_with_default_" + sc.secretVar
+				t.Run(name, func(t *testing.T) {
+					setCleanLocalEnv(t)
+					t.Setenv("APP_ENV", "development")
+					t.Setenv("ENCRYPTION_KEY", sc.encKey)
+					t.Setenv("SESSION_SECRET", sc.sessSec)
+					t.Setenv("SCHEDULER_WEBHOOK_SECRET", sc.hookSec)
+					t.Setenv(uc.envVar, uc.value)
+
+					_, err := Load()
+					if err == nil {
+						t.Fatalf("expected Load() to fail for %s=%q with default %s", uc.envVar, uc.value, sc.secretVar)
+					}
+					if !strings.Contains(err.Error(), sc.secretVar) {
+						t.Fatalf("expected error to name offending env var %s, got: %v", sc.secretVar, err)
+					}
+					assertNoSecretInString(t, err.Error())
+				})
+			}
+		}
+	})
+
+	t.Run("non_local_ip_literals_are_rejected_with_defaults", func(t *testing.T) {
+		for _, hostURL := range []string{
+			"http://192.168.1.50:8080",
+			"http://[2001:db8::1]:8080",
+			"http://203.0.113.10:8080",
+		} {
+			setCleanLocalEnv(t)
+			t.Setenv("INGRESS_BASE_URL", hostURL)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("expected Load() to reject default keys with non-local IP %s", hostURL)
+			}
+			assertNoSecretInString(t, err.Error())
+		}
+	})
+
+	t.Run("non_dev_non_test_env_rejects_default_encryption_key_even_on_localhost", func(t *testing.T) {
+		for _, envName := range []string{"staging", "prod", "production"} {
+			for _, keyVal := range []string{"", defaultDevEncryptionKey} {
+				setCleanLocalEnv(t)
+				t.Setenv("APP_ENV", envName)
+				t.Setenv("ENCRYPTION_KEY", keyVal)
+				t.Setenv("SESSION_SECRET", customSess)
+				t.Setenv("SCHEDULER_WEBHOOK_SECRET", customHook)
+
+				_, err := Load()
+				if err == nil {
+					t.Fatalf("expected Load() to reject APP_ENV=%q with default/missing ENCRYPTION_KEY", envName)
+				}
+				if !strings.Contains(err.Error(), "ENCRYPTION_KEY") {
+					t.Fatalf("expected error naming ENCRYPTION_KEY, got: %v", err)
+				}
+				assertNoSecretInString(t, err.Error())
+			}
+		}
+	})
+
+	t.Run("non_default_secrets_allowed_on_public_origin", func(t *testing.T) {
+		origOut := log.Writer()
+		t.Cleanup(func() { log.SetOutput(origOut) })
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+
+		setCleanLocalEnv(t)
+		t.Setenv("APP_ENV", "staging")
+		t.Setenv("ENCRYPTION_KEY", customEncKey)
+		t.Setenv("SESSION_SECRET", customSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", customHook)
+		t.Setenv("WEB_ORIGIN", "https://hooktap.example.com")
+		t.Setenv("INGRESS_BASE_URL", "https://in.hooktap.example.com")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "in.hooktap.example.com")
+
+		if _, err := Load(); err != nil {
+			t.Fatalf("expected non-default secrets on public origin to succeed, got: %v", err)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected no default-key warning with custom secrets, got: %q", logBuf.String())
+		}
+	})
+
+	t.Run("allow_insecure_default_keys_overrides_non_prod_with_loud_warning", func(t *testing.T) {
+		origOut := log.Writer()
+		t.Cleanup(func() { log.SetOutput(origOut) })
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+
+		setCleanLocalEnv(t)
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("WEB_ORIGIN", "https://hooktap.example.com")
+		t.Setenv("ALLOW_INSECURE_DEFAULT_KEYS", "true")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("expected ALLOW_INSECURE_DEFAULT_KEYS=true to allow startup, got: %v", err)
+		}
+		if !cfg.AllowInsecureDefaultKeys {
+			t.Fatalf("expected cfg.AllowInsecureDefaultKeys=true")
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "WARNING:") || !strings.Contains(logged, "ALLOW_INSECURE_DEFAULT_KEYS=true") {
+			t.Fatalf("expected loud warning log for ALLOW_INSECURE_DEFAULT_KEYS=true, got: %q", logged)
+		}
+		assertNoSecretInString(t, logged)
+	})
+
+	t.Run("production_never_bypassed_by_allow_insecure_default_keys", func(t *testing.T) {
+		setCleanLocalEnv(t)
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("ENCRYPTION_KEY", defaultDevEncryptionKey)
+		t.Setenv("SESSION_SECRET", customSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", customHook)
+		t.Setenv("ALLOW_INSECURE_DEFAULT_KEYS", "true")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatalf("expected production to reject default ENCRYPTION_KEY even with ALLOW_INSECURE_DEFAULT_KEYS=true")
+		}
+		assertNoSecretInString(t, err.Error())
 	})
 }
