@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
+	"log"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ type Config struct {
 	ServerPort            string
 	WebOrigin             string
 	IngressBaseURL        string
+	IngressPublicDomain   string
 	WildcardIngressDomain string
 	TrustedProxies        []string
 
@@ -66,11 +69,42 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("ENCRYPTION_KEY must be 32 bytes (64 hex chars), got %d bytes", len(encKey))
 	}
 
+	webOriginRaw := strings.TrimSpace(os.Getenv("WEB_ORIGIN"))
+	webOrigin := webOriginRaw
+	if webOrigin == "" {
+		webOrigin = "http://localhost:3000"
+	}
+
+	ingressPublicDomain, err := normalizeIngressDomain(os.Getenv("INGRESS_PUBLIC_DOMAIN"))
+	if err != nil {
+		return nil, err
+	}
+
+	ingressBaseURL := strings.TrimSpace(os.Getenv("INGRESS_BASE_URL"))
+	if ingressBaseURL == "" {
+		if ingressPublicDomain != "" {
+			scheme := deriveIngressScheme(webOriginRaw, appEnv)
+			ingressBaseURL = scheme + "://" + ingressPublicDomain
+		} else {
+			ingressBaseURL = "http://localhost:8080"
+		}
+	}
+
+	githubCallbackURL := strings.TrimSpace(os.Getenv("GITHUB_CALLBACK_URL"))
+	if githubCallbackURL == "" {
+		if ingressPublicDomain != "" {
+			githubCallbackURL = strings.TrimRight(webOrigin, "/") + "/api/v1/auth/github/callback"
+		} else {
+			githubCallbackURL = strings.TrimRight(ingressBaseURL, "/") + "/api/v1/auth/github/callback"
+		}
+	}
+
 	cfg := &Config{
 		AppEnv:                 appEnv,
 		ServerPort:             getEnv("SERVER_PORT", "8080"),
-		WebOrigin:              getEnv("WEB_ORIGIN", "http://localhost:3000"),
-		IngressBaseURL:         getEnv("INGRESS_BASE_URL", "http://localhost:8080"),
+		WebOrigin:              webOrigin,
+		IngressBaseURL:         ingressBaseURL,
+		IngressPublicDomain:    ingressPublicDomain,
 		WildcardIngressDomain:  os.Getenv("WILDCARD_INGRESS_DOMAIN"),
 		TrustedProxies:         parseCSVEnv("TRUSTED_PROXIES"),
 		DatabaseURL:            getEnv("DATABASE_URL", "postgres://postgres:postgres@postgres:5432/hooktap?sslmode=disable"),
@@ -80,7 +114,7 @@ func Load() (*Config, error) {
 		SessionSecret:          getEnv("SESSION_SECRET", defaultDevSessionSecret),
 		GitHubClientID:         os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret:     os.Getenv("GITHUB_CLIENT_SECRET"),
-		GitHubCallbackURL:      getEnv("GITHUB_CALLBACK_URL", getEnv("INGRESS_BASE_URL", "http://localhost:8080")+"/api/v1/auth/github/callback"),
+		GitHubCallbackURL:      githubCallbackURL,
 		DevLoginBypass:         appEnv == "test" && os.Getenv("DEV_LOGIN_BYPASS") == "true",
 		MaxBodyBytes:           getEnvInt64("MAX_BODY_BYTES", 2097152),
 		ForwardTimeoutMS:       getEnvInt("FORWARD_TIMEOUT_MS", 25000),
@@ -103,9 +137,50 @@ func Load() (*Config, error) {
 		if cfg.SchedulerWebhookSecret == "" || cfg.SchedulerWebhookSecret == defaultDevWebhookSecret {
 			return nil, fmt.Errorf("SCHEDULER_WEBHOOK_SECRET must be set to a non-default secret in production")
 		}
+		if cfg.IngressPublicDomain == "" {
+			log.Printf("WARNING: INGRESS_PUBLIC_DOMAIN is not set in production; /in/* webhook ingress shares an origin with the app UI (%s). Set INGRESS_PUBLIC_DOMAIN and use deploy/Caddyfile.split-origin for full origin isolation.", cfg.WebOrigin)
+		}
 	}
 
 	return cfg, nil
+}
+
+func normalizeIngressDomain(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", fmt.Errorf("invalid INGRESS_PUBLIC_DOMAIN %q: contains whitespace", raw)
+	}
+	parseTarget := trimmed
+	if !strings.Contains(parseTarget, "://") {
+		parseTarget = "http://" + parseTarget
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil {
+		return "", fmt.Errorf("invalid INGRESS_PUBLIC_DOMAIN %q: %w", raw, err)
+	}
+	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return "", fmt.Errorf("invalid INGRESS_PUBLIC_DOMAIN %q: missing hostname", raw)
+	}
+	return host, nil
+}
+
+func deriveIngressScheme(webOriginRaw, appEnv string) string {
+	if webOriginRaw != "" {
+		if u, err := url.Parse(webOriginRaw); err == nil {
+			scheme := strings.ToLower(u.Scheme)
+			if scheme == "http" || scheme == "https" {
+				return scheme
+			}
+		}
+	}
+	if appEnv == "production" {
+		return "https"
+	}
+	return "http"
 }
 
 func parseCSVEnv(key string) []string {

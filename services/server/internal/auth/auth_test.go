@@ -809,3 +809,71 @@ func TestGitHubOAuthCSRFNextRedirectAndCookieExpiry(t *testing.T) {
 		t.Fatalf("expected sanitized redirect to /dashboard, got %q", got)
 	}
 }
+
+func TestAuthCookiesAreHostOnly(t *testing.T) {
+	gh := &mockGitHubClient{user: &auth.GitHubUser{ID: 7777, Login: "hostonly", AvatarURL: "https://avatars.githubusercontent.com/u/7777"}}
+	r, _, _ := newTestServer(t, "test", true, gh)
+
+	assertHostOnly := func(t *testing.T, label string, rec *httptest.ResponseRecorder, expectedNames ...string) {
+		t.Helper()
+		for _, raw := range rec.Header().Values("Set-Cookie") {
+			if strings.Contains(strings.ToLower(raw), "domain=") {
+				t.Errorf("%s: Set-Cookie must not include Domain attribute (got %q)", label, raw)
+			}
+		}
+		seen := make(map[string]bool)
+		for _, c := range rec.Result().Cookies() {
+			seen[c.Name] = true
+			if c.Domain != "" {
+				t.Errorf("%s: cookie %q Domain = %q, want empty (host-only)", label, c.Name, c.Domain)
+			}
+		}
+		for _, name := range expectedNames {
+			if !seen[name] {
+				t.Errorf("%s: expected cookie %q to be set", label, name)
+			}
+		}
+	}
+
+	// 1. OAuth login sets host-only ht_oauth_state cookie
+	loginRec := httptest.NewRecorder()
+	r.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("github/login expected 302, got %d", loginRec.Code)
+	}
+	assertHostOnly(t, "github/login", loginRec, auth.OAuthStateCookieName)
+
+	loc, _ := url.Parse(loginRec.Header().Get("Location"))
+	var stateCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == auth.OAuthStateCookieName {
+			stateCookie = c
+		}
+	}
+
+	// 2. OAuth callback sets host-only ht_session and clears host-only ht_oauth_state
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=ok&state="+loc.Query().Get("state"), nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	r.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("github/callback expected 302, got %d", cbRec.Code)
+	}
+	assertHostOnly(t, "github/callback", cbRec, auth.SessionCookieName, auth.OAuthStateCookieName)
+
+	// 3. Dev-login sets host-only ht_session cookie
+	sessionCookie := devLoginCookie(t, r, 7778, "devhostonly")
+	if sessionCookie.Domain != "" {
+		t.Fatalf("dev-login cookie Domain = %q, want empty", sessionCookie.Domain)
+	}
+
+	// 4. Logout clears host-only ht_session cookie
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	r.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("logout expected 200, got %d", logoutRec.Code)
+	}
+	assertHostOnly(t, "logout", logoutRec, auth.SessionCookieName)
+}

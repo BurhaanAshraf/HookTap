@@ -207,6 +207,8 @@ func (h *Handler) issueSessionCookie(c *gin.Context, userID string) error {
 	return nil
 }
 
+// setCookie writes a host-only cookie (Domain is intentionally left empty so session and
+// OAuth state cookies are never shared across sibling/ingress subdomains).
 func (h *Handler) setCookie(c *gin.Context, name, value string, maxAge int) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     name,
@@ -219,6 +221,7 @@ func (h *Handler) setCookie(c *gin.Context, name, value string, maxAge int) {
 	})
 }
 
+// clearCookie expires a host-only cookie (Domain intentionally omitted to match setCookie).
 func (h *Handler) clearCookie(c *gin.Context, name string) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     name,

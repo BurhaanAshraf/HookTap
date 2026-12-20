@@ -101,7 +101,8 @@ func main() {
 	ingressHandler := ingress.NewHandler(repo, rateLimiter, publisher, cfg.MaxBodyBytes, cfg.EventRetentionDays).
 		WithTunnelForwarder(tunnelHub, repo).
 		WithOfflineBuffer(bufferStore).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithIngressHostGuard(cfg.IngressPublicDomain, cfg.WildcardIngressDomain)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).

@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 )
 
@@ -83,6 +86,153 @@ func TestProductionConfigRejectsDefaultSecrets(t *testing.T) {
 		}
 		if len(cfg2.TrustedProxies) != 2 || cfg2.TrustedProxies[0] != "127.0.0.1" || cfg2.TrustedProxies[1] != "10.0.0.0/8" {
 			t.Fatalf("unexpected TrustedProxies: %v", cfg2.TrustedProxies)
+		}
+	})
+}
+
+func TestIngressPublicDomainAndOAuthCallbackDecoupling(t *testing.T) {
+	validEncKey := "1111111111111111111111111111111111111111111111111111111111111111"
+	validSess := "prod-session-secret-that-is-at-least-32-chars-long"
+	validHook := "prod-scheduler-webhook-secret-strong"
+
+	t.Run("normalizes_ingress_public_domain_derives_base_url_and_keeps_oauth_callback_on_web_origin", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("ENCRYPTION_KEY", validEncKey)
+		t.Setenv("SESSION_SECRET", validSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", validHook)
+		t.Setenv("WEB_ORIGIN", "https://app.example.com/")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "  HTTPS://In.HookTap.Example.COM:443/in/  ")
+		t.Setenv("INGRESS_BASE_URL", "")
+		t.Setenv("GITHUB_CALLBACK_URL", "")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.IngressPublicDomain != "in.hooktap.example.com" {
+			t.Fatalf("IngressPublicDomain = %q, want %q", cfg.IngressPublicDomain, "in.hooktap.example.com")
+		}
+		if cfg.IngressBaseURL != "https://in.hooktap.example.com" {
+			t.Fatalf("IngressBaseURL = %q, want %q", cfg.IngressBaseURL, "https://in.hooktap.example.com")
+		}
+		if cfg.GitHubCallbackURL != "https://app.example.com/api/v1/auth/github/callback" {
+			t.Fatalf("GitHubCallbackURL = %q, want %q", cfg.GitHubCallbackURL, "https://app.example.com/api/v1/auth/github/callback")
+		}
+	})
+
+	t.Run("derives_https_in_production_when_web_origin_unset_and_http_in_dev", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("ENCRYPTION_KEY", validEncKey)
+		t.Setenv("SESSION_SECRET", validSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", validHook)
+		t.Setenv("WEB_ORIGIN", "")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "in.prod.example.com/")
+		t.Setenv("INGRESS_BASE_URL", "")
+		t.Setenv("GITHUB_CALLBACK_URL", "")
+
+		cfgProd, err := Load()
+		if err != nil {
+			t.Fatalf("prod Load() error: %v", err)
+		}
+		if cfgProd.IngressBaseURL != "https://in.prod.example.com" {
+			t.Fatalf("prod IngressBaseURL = %q, want https://in.prod.example.com", cfgProd.IngressBaseURL)
+		}
+
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("WEB_ORIGIN", "http://localhost:3000")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "in.localhost")
+		t.Setenv("INGRESS_BASE_URL", "")
+		t.Setenv("GITHUB_CALLBACK_URL", "")
+
+		cfgDev, err := Load()
+		if err != nil {
+			t.Fatalf("dev Load() error: %v", err)
+		}
+		if cfgDev.IngressBaseURL != "http://in.localhost" {
+			t.Fatalf("dev IngressBaseURL = %q, want http://in.localhost", cfgDev.IngressBaseURL)
+		}
+		if cfgDev.GitHubCallbackURL != "http://localhost:3000/api/v1/auth/github/callback" {
+			t.Fatalf("dev GitHubCallbackURL = %q, want http://localhost:3000/api/v1/auth/github/callback", cfgDev.GitHubCallbackURL)
+		}
+	})
+
+	t.Run("preserves_explicit_ingress_base_url_and_legacy_dev_oauth_default", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("WEB_ORIGIN", "http://localhost:3000")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "")
+		t.Setenv("INGRESS_BASE_URL", "http://localhost:8080")
+		t.Setenv("GITHUB_CALLBACK_URL", "")
+
+		cfgLegacy, err := Load()
+		if err != nil {
+			t.Fatalf("legacy Load() error: %v", err)
+		}
+		if cfgLegacy.GitHubCallbackURL != "http://localhost:8080/api/v1/auth/github/callback" {
+			t.Fatalf("legacy GitHubCallbackURL = %q, want http://localhost:8080/api/v1/auth/github/callback", cfgLegacy.GitHubCallbackURL)
+		}
+
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "in.example.com")
+		t.Setenv("INGRESS_BASE_URL", "https://custom.example.com:8443")
+		cfgExplicit, err := Load()
+		if err != nil {
+			t.Fatalf("explicit Load() error: %v", err)
+		}
+		if cfgExplicit.IngressBaseURL != "https://custom.example.com:8443" {
+			t.Fatalf("explicit IngressBaseURL = %q, want https://custom.example.com:8443", cfgExplicit.IngressBaseURL)
+		}
+		if cfgExplicit.GitHubCallbackURL != "http://localhost:3000/api/v1/auth/github/callback" {
+			t.Fatalf("decoupled GitHubCallbackURL = %q, want http://localhost:3000/api/v1/auth/github/callback", cfgExplicit.GitHubCallbackURL)
+		}
+	})
+
+	t.Run("rejects_invalid_ingress_public_domain", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "bad host name")
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected Load() to reject INGRESS_PUBLIC_DOMAIN with whitespace")
+		}
+	})
+
+	t.Run("logs_production_shared_origin_warning_only_when_unset", func(t *testing.T) {
+		origOut := log.Writer()
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("ENCRYPTION_KEY", validEncKey)
+		t.Setenv("SESSION_SECRET", validSess)
+		t.Setenv("SCHEDULER_WEBHOOK_SECRET", validHook)
+		t.Setenv("WEB_ORIGIN", "https://hooktap.example.com")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "")
+
+		if _, err := Load(); err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if !strings.Contains(buf.String(), "INGRESS_PUBLIC_DOMAIN") || !strings.Contains(buf.String(), "shares an origin") {
+			t.Fatalf("expected production shared-origin warning in logs, got %q", buf.String())
+		}
+
+		// With INGRESS_PUBLIC_DOMAIN set, no warning should be logged.
+		buf.Reset()
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "in.hooktap.example.com")
+		if _, err := Load(); err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected no warning when INGRESS_PUBLIC_DOMAIN is set, got %q", buf.String())
+		}
+
+		// In development without INGRESS_PUBLIC_DOMAIN, no production warning should be logged.
+		buf.Reset()
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("INGRESS_PUBLIC_DOMAIN", "")
+		if _, err := Load(); err != nil {
+			t.Fatalf("dev Load() unexpected error: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected no warning in development, got %q", buf.String())
 		}
 	})
 }

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +29,21 @@ const (
 	SandboxMaxBodyBytes    int64 = 100 * 1024 // 100 KB
 	SandboxMaxEvents             = 100
 	SandboxRateLimitPerMin       = 30
+
+	ingressSandboxCSP    = "sandbox; default-src 'none'"
+	neutralizedMediaType = "text/plain; charset=utf-8"
 )
+
+// activeContentMediaTypes lists MIME types capable of active browser execution or scripting
+// when rendered inline; these are rewritten to text/plain; charset=utf-8 on /in/* responses
+// while preserving exact raw response body bytes.
+var activeContentMediaTypes = map[string]struct{}{
+	"text/html":             {},
+	"application/xhtml+xml": {},
+	"image/svg+xml":         {},
+	"text/xml":              {},
+	"application/xml":       {},
+}
 
 // Store defines the persistence operations required by the ingress handler.
 type Store interface {
@@ -67,15 +83,17 @@ func (p *RedisEventPublisher) PublishEvent(ctx context.Context, endpointID strin
 
 // Handler processes incoming webhook traffic at /in/:slug and optional wildcard subdomains.
 type Handler struct {
-	store              Store
-	limiter            RateLimiter
-	publisher          EventPublisher
-	forwarder          TunnelForwarder
-	stateUpdater       DeliveryStateUpdater
-	buffer             tunnel.BufferStore
-	cipher             *crypto.Cipher
-	maxBodyBytes       int64
-	eventRetentionDays int
+	store                 Store
+	limiter               RateLimiter
+	publisher             EventPublisher
+	forwarder             TunnelForwarder
+	stateUpdater          DeliveryStateUpdater
+	buffer                tunnel.BufferStore
+	cipher                *crypto.Cipher
+	maxBodyBytes          int64
+	eventRetentionDays    int
+	ingressPublicDomain   string
+	wildcardIngressDomain string
 }
 
 // NewHandler creates an ingress Handler.
@@ -114,6 +132,14 @@ func (h *Handler) WithCipher(cipher *crypto.Cipher) *Handler {
 	return h
 }
 
+// WithIngressHostGuard restricts ingress requests to publicDomain (and optional wildcardDomain)
+// when publicDomain is non-empty, returning 404 on mismatched Host headers.
+func (h *Handler) WithIngressHostGuard(publicDomain, wildcardDomain string) *Handler {
+	h.ingressPublicDomain = normalizeHostConfig(publicDomain)
+	h.wildcardIngressDomain = normalizeHostConfig(wildcardDomain)
+	return h
+}
+
 // Handle routes ANY /in/:slug and ANY /in/:slug/*subpath.
 func (h *Handler) Handle(c *gin.Context) {
 	slug := c.Param("slug")
@@ -149,6 +175,14 @@ func WildcardSubdomainMiddleware(wildcardDomain string, h *Handler) gin.HandlerF
 
 // HandleIngress captures exact raw bytes, enforces limits, persists to Postgres, and publishes to SSE.
 func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
+	// Force a safe browsing context on every /in/* response (captured, buffered, live, or error).
+	applyIngressSafetyHeaders(c.Writer.Header())
+
+	if !h.isAllowedIngressHost(c.Request.Host) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+
 	ctx := c.Request.Context()
 
 	ep, err := h.store.GetEndpointBySlug(ctx, slug)
@@ -298,15 +332,30 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	h.publishSummary(ctx, ep.ID, ev)
 
 	// Write sanitized response headers and exact raw response body back to the external webhook caller.
+	sanitized := SanitizeResponseHeaders(res.Headers)
+	neutralizeActiveContentType(sanitized)
+
 	outHeaders := c.Writer.Header()
-	for k, vals := range res.Headers {
-		if strings.EqualFold(k, "Content-Length") {
+	hasUpstreamCacheControl := false
+	for _, v := range sanitized.Values("Cache-Control") {
+		if strings.TrimSpace(v) != "" {
+			hasUpstreamCacheControl = true
+			break
+		}
+	}
+	if hasUpstreamCacheControl {
+		outHeaders.Del("Cache-Control")
+	}
+	for k, vals := range sanitized {
+		if strings.EqualFold(k, "Cache-Control") && !hasUpstreamCacheControl {
 			continue
 		}
 		for _, v := range vals {
 			outHeaders.Add(k, v)
 		}
 	}
+	// Unconditionally enforce safe browsing context headers, overriding any upstream values.
+	applyIngressSafetyHeaders(outHeaders)
 	outHeaders.Set("X-HookTap-Event-Id", ev.ID)
 	statusCode := res.StatusCode
 	if statusCode < 200 || statusCode > 599 {
@@ -316,6 +365,100 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	if len(res.Body) > 0 && c.Request.Method != http.MethodHead && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {
 		_, _ = c.Writer.Write(res.Body)
 	}
+}
+
+func applyIngressSafetyHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", ingressSandboxCSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	if strings.TrimSpace(h.Get("Cache-Control")) == "" {
+		h.Set("Cache-Control", "no-store")
+	}
+}
+
+func isActiveContentType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		// Browsers may still honor the base MIME type even when parameters are malformed.
+		base := strings.ToLower(strings.TrimSpace(strings.Split(trimmed, ";")[0]))
+		_, active := activeContentMediaTypes[base]
+		return active
+	}
+	_, active := activeContentMediaTypes[strings.ToLower(mediaType)]
+	return active
+}
+
+func neutralizeActiveContentType(h http.Header) {
+	for _, ct := range h.Values("Content-Type") {
+		if isActiveContentType(ct) {
+			h.Set("Content-Type", neutralizedMediaType)
+			return
+		}
+	}
+}
+
+func (h *Handler) isAllowedIngressHost(reqHost string) bool {
+	if h.ingressPublicDomain == "" {
+		return true
+	}
+	host := normalizeRequestHost(reqHost)
+	if host == "" {
+		return false
+	}
+	if host == h.ingressPublicDomain {
+		return true
+	}
+	if h.wildcardIngressDomain != "" {
+		if host == h.wildcardIngressDomain {
+			return true
+		}
+		suffix := "." + h.wildcardIngressDomain
+		if strings.HasSuffix(host, suffix) {
+			slug := strings.TrimSuffix(host, suffix)
+			if slug != "" && !strings.Contains(slug, ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeRequestHost(rawHost string) string {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if host == "" {
+		return ""
+	}
+	if stripped, _, err := net.SplitHostPort(host); err == nil {
+		host = stripped
+	}
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+	return host
+}
+
+func normalizeHostConfig(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			return strings.ToLower(strings.TrimRight(u.Hostname(), "."))
+		}
+	}
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	if stripped, _, err := net.SplitHostPort(s); err == nil {
+		s = stripped
+	}
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(s), "."))
 }
 
 func (h *Handler) handleForwardError(c *gin.Context, ctx context.Context, ep *db.Endpoint, ev *db.Event, fwdErr error) {

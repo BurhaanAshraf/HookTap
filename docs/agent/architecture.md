@@ -1,10 +1,10 @@
 # Architecture & Monorepo Layout (Chunks 0–6)
 
 ## Directory Layout
-- `go.work`, `docker-compose.yml`, `docker-compose.prod.yml`, `deploy/Caddyfile`, `.env.prod.example`, `.github/workflows/{ci,publish}.yml`, `Makefile`, `migrations/0001_init.sql`.
+- `go.work`, `docker-compose.yml`, `docker-compose.prod.yml`, `deploy/Caddyfile`, `deploy/Caddyfile.split-origin`, `.env.prod.example`, `.github/workflows/{ci,publish}.yml`, `Makefile`, `migrations/0001_init.sql`.
 - `services/server/` (`module github.com/hooktap/hooktap/services/server`, Gin `v1.12.0`, `coder/websocket v1.8.14`, `pgx/v5`, `go-redis/v9`):
   - `cmd/server/main.go` — Wires `crypto.Cipher`, `db.Repository`, `tunnel.{RedisPresenceStore,RedisBufferStore,Hub,Drainer}`, `dispatcher`, `jobs.{RedisStateStore,Executor,Handler,Worker}`, `auth.Handler`, `ingress.Handler`, `handler.{Health,Sandbox,Endpoints,Events,Replays,Jobs}`, `sse.StreamHandler`; shutdown order: `jobWorker.Shutdown` → `drainer.Shutdown` → `tunnelHub.Shutdown` → `srv.Shutdown`.
-  - `internal/config/config.go` — `config.Load()` incl. `GitHubCallbackURL`, `DevLoginBypass`, `MaxBodyBytes`, `ForwardTimeoutMS`, `BufferMaxEvents`, `EventRetentionDays`, `Dispatcher` (`redis`|`scheduler`), `Scheduler*`, `ServerPublicURL` + prod secret validation.
+  - `internal/config/config.go` — `config.Load()` incl. `IngressPublicDomain` (derives `IngressBaseURL`, decouples `GitHubCallbackURL` onto `WebOrigin`, warns in prod when unset), `GitHubCallbackURL`, `DevLoginBypass`, `MaxBodyBytes`, `ForwardTimeoutMS`, `BufferMaxEvents`, `EventRetentionDays`, `Dispatcher` (`redis`|`scheduler`), `Scheduler*`, `ServerPublicURL` + prod secret validation.
   - `internal/crypto/aes.go` — AES-256-GCM cipher, SHA-256 token hashing, `RandomTokenHex`.
   - `internal/db/` — `db.go`, `migrate.go`, `repo.go` (sandbox & events), `auth_repo.go`, `endpoints_repo.go`, `attempts_repo.go`, `retention_repo.go` (`DeleteExpiredEvents`, `DeleteExpiredSandboxEndpoints`, `GetEventsByIDsForEndpoint`).
   - `internal/auth/` — `store.go`, `middleware.go`, `oauth.go`, `device.go`, `auth_test.go`.
@@ -12,7 +12,7 @@
   - `internal/redaction/` — `redaction.go`, `redaction_test.go` (stdlib JSONPath redactor with `UseNumber()`, `SetEscapeHTML(false)`, depth-64 guard, path validator).
   - `internal/dispatcher/` — `dispatcher.go`, `redis.go`, `scheduler.go`, `memory.go`, `dispatcher_test.go` (`JobDispatcher` seam).
   - `internal/jobs/` — `security.go`, `idempotency.go`, `executor.go`, `handler.go`, `worker.go`, `jobs_test.go` (`/internal/jobs/*` webhooks, idempotency, burst lock, local Redis consumer).
-  - `internal/ingress/` — `handler.go` (raw capture, HMAC verify → JSONPath redaction for DB storage, unredacted live forward, Redis offline buffering), `headers.go`, `ratelimit.go`, `handler_test.go`.
+  - `internal/ingress/` — `handler.go` (Host Guard when `INGRESS_PUBLIC_DOMAIN` set, raw capture, HMAC verify → JSONPath redaction for DB storage, unredacted live forward, forced safe browsing headers & active `Content-Type` neutralization, Redis offline buffering), `headers.go` (`StripHopByHopHeaders`, `SanitizeResponseHeaders`), `ratelimit.go`, `handler_test.go`, `fidelity_test.go`.
   - `internal/tunnel/` — `protocol.go`, `presence.go`, `buffer.go` (`RedisBufferStore`), `drainer.go` (`Drainer`), `hub.go`, `hub_test.go`, `drainer_test.go`.
   - `internal/sse/stream.go` — Redis Pub/Sub → Gin SSE (`15s` keepalives, enforces ownership on non-sandbox endpoints).
   - `internal/handler/` — `health.go`, `sandbox.go`, `endpoints.go` (validates `redact_json_paths`), `events.go`, `replays.go`, `jobs.go` (`schedule-replay`, `bulk-replay`, `burst`, `GET /jobs/:job_id`) + tests.
@@ -34,8 +34,9 @@
 - **Sandbox Public / Owner-Only Otherwise (`OptionalAuth`):** `GET /api/v1/endpoints/:id/stream`, `GET /api/v1/endpoints/:id/events`, `GET /api/v1/events/:id`, `GET /api/v1/events/:id/attempts`.
 - **Internal Scheduler Webhooks (HMAC-SHA256 `SCHEDULER_WEBHOOK_SECRET`):** `POST /internal/jobs/replay`, `POST /internal/jobs/burst`, `POST /internal/jobs/retention`.
 
-## Single-VM Production Topology (`docker-compose.prod.yml` + `deploy/Caddyfile`)
-- **Edge Proxy (`caddy:2-alpine`):** Publishes only `80:80` and `443:443`; terminates automatic Let's Encrypt TLS for `{$HOOKTAP_DOMAIN}` (optional `{$ACME_EMAIL}`) with persistent `caddy_data:/data` & `caddy_config:/config` volumes.
-- **Same-Origin Routing:** `/api/*`, `/ws/*`, `/in/*` → `server:8080` (`flush_interval -1` for SSE, native WS upgrade, `X-Real-IP`); all other paths → `web:3000`. `/internal/jobs/*` stays unexposed in default `DISPATCHER=redis` mode.
+## Single-VM Production Topology (`docker-compose.prod.yml` + `deploy/Caddyfile*`)
+- **Edge Proxy (`caddy:2-alpine`):** Publishes only `80:80` and `443:443`; mounts `${CADDYFILE:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro`; terminates automatic Let's Encrypt TLS with persistent `caddy_data:/data` & `caddy_config:/config` volumes.
+- **Single-Domain Mode (`deploy/Caddyfile`, default):** `{$HOOKTAP_DOMAIN}` routes `/api/*`, `/ws/*`, `/in/*` → `server:8080` (`flush_interval -1` for SSE, native WS upgrade, `X-Real-IP`, `?Referrer-Policy` preserving `no-referrer` on `/in/*`); all other paths → `web:3000`. `/internal/jobs/*` stays unexposed in default `DISPATCHER=redis` mode.
+- **Split-Origin Mode (`deploy/Caddyfile.split-origin`, recommended):** `{$HOOKTAP_DOMAIN}` routes only `/api/*` and `/ws/*` → `server:8080` and `/*` → `web:3000` (no `/in/*`); `{$HOOKTAP_INGRESS_DOMAIN}` routes only `/in/*` → `server:8080` and responds `404` for everything else. Pairs with `INGRESS_PUBLIC_DOMAIN` server-side Host Guard.
 - **Network & 1 GiB Tuning:** Private bridge subnet `172.28.0.0/24` locked to `TRUSTED_PROXIES=172.28.0.0/24`; zero host ports on `server`/`web`/`postgres`/`redis`; memory limits + Postgres (`shared_buffers=128MB`, `max_connections=50`), Redis (`--maxmemory 128mb --maxmemory-policy noeviction`), Go (`GOMEMLIMIT=160MiB`), Node (`--max-old-space-size=256`).
 - **Prebuilt Images (`.github/workflows/publish.yml`):** Pushes `linux/amd64` `ghcr.io/burhaanashraf/hooktap-{server,web}` (`latest` + `sha-<7hex>`) on `main` pushes (`web` built with `NEXT_PUBLIC_API_URL=`).
