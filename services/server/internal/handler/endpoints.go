@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	slugRegex     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$`)
+	slugRegex     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{6,61}[a-z0-9]$`)
 	reservedSlugs = map[string]struct{}{
 		"api":       {},
 		"in":        {},
@@ -84,6 +84,7 @@ type EndpointResponse struct {
 	HMACProvider      string     `json:"hmac_provider"`
 	HMACHeaderName    *string    `json:"hmac_header_name,omitempty"`
 	HasHMACSecret     bool       `json:"has_hmac_secret"`
+	HMACEnforce       bool       `json:"hmac_enforce"`
 	RedactJSONPaths   []string   `json:"redact_json_paths"`
 	MaskedHeaders     []string   `json:"masked_headers"`
 	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
@@ -156,6 +157,7 @@ func (h *EndpointsHandler) toDTO(ep *db.Endpoint, online bool, bufferedCount int
 		HMACProvider:      ep.HMACProvider,
 		HMACHeaderName:    ep.HMACHeaderName,
 		HasHMACSecret:     len(ep.EncryptedHMACSecret) > 0,
+		HMACEnforce:       ep.HMACEnforce,
 		RedactJSONPaths:   redact,
 		MaskedHeaders:     masked,
 		ExpiresAt:         ep.ExpiresAt,
@@ -217,6 +219,7 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		HMACProvider      string   `json:"hmac_provider"`
 		HMACHeaderName    *string  `json:"hmac_header_name"`
 		HMACSecret        *string  `json:"hmac_secret"`
+		HMACEnforce       bool     `json:"hmac_enforce"`
 		RedactJSONPaths   []string `json:"redact_json_paths"`
 		MaskedHeaders     []string `json:"masked_headers"`
 	}
@@ -266,8 +269,22 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		return
 	}
 
+	headerName := normalizeOptionalHeader(req.HMACHeaderName)
+	if headerName != nil {
+		if err := validateHMACHeaderName(*headerName); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	hasSecret := req.HMACSecret != nil && *req.HMACSecret != ""
+	if err := validateHMACEnforce(req.HMACEnforce, provider, hasSecret, headerName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	var encSecret []byte
-	if req.HMACSecret != nil && *req.HMACSecret != "" {
+	if hasSecret {
 		var err error
 		encSecret, err = h.cipher.Encrypt([]byte(*req.HMACSecret))
 		if err != nil {
@@ -288,14 +305,6 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		masked = defaultMaskedHeaders
 	}
 
-	headerName := normalizeOptionalHeader(req.HMACHeaderName)
-	if headerName != nil {
-		if err := validateHMACHeaderName(*headerName); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-	}
-
 	ep, err := h.store.CreateEndpoint(c.Request.Context(), db.CreateEndpointParams{
 		UserID:              user.ID,
 		Slug:                slug,
@@ -304,6 +313,7 @@ func (h *EndpointsHandler) Create(c *gin.Context) {
 		HMACProvider:        provider,
 		HMACHeaderName:      headerName,
 		EncryptedHMACSecret: encSecret,
+		HMACEnforce:         req.HMACEnforce,
 		RedactJSONPaths:     req.RedactJSONPaths,
 		MaskedHeaders:       masked,
 	})
@@ -384,6 +394,7 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 		HMACProvider      *string  `json:"hmac_provider"`
 		HMACHeaderName    *string  `json:"hmac_header_name"`
 		HMACSecret        *string  `json:"hmac_secret"`
+		HMACEnforce       *bool    `json:"hmac_enforce"`
 		RedactJSONPaths   []string `json:"redact_json_paths"`
 		MaskedHeaders     []string `json:"masked_headers"`
 	}
@@ -436,6 +447,21 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 		}
 	}
 
+	hmacEnforce := ep.HMACEnforce
+	if req.HMACEnforce != nil {
+		hmacEnforce = *req.HMACEnforce
+	}
+
+	// Evaluate effective post-change state before encrypting or persisting.
+	effectiveHasSecret := len(ep.EncryptedHMACSecret) > 0
+	if req.HMACSecret != nil {
+		effectiveHasSecret = *req.HMACSecret != ""
+	}
+	if err := validateHMACEnforce(hmacEnforce, provider, effectiveHasSecret, headerName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	// *string semantics: nil preserves existing secret, "" clears it, non-empty encrypts new secret.
 	encSecret := ep.EncryptedHMACSecret
 	if req.HMACSecret != nil {
@@ -473,6 +499,7 @@ func (h *EndpointsHandler) Patch(c *gin.Context) {
 		HMACProvider:        provider,
 		HMACHeaderName:      headerName,
 		EncryptedHMACSecret: encSecret,
+		HMACEnforce:         hmacEnforce,
 		RedactJSONPaths:     redactPaths,
 		MaskedHeaders:       maskedHeaders,
 	})
@@ -530,11 +557,27 @@ func (h *EndpointsHandler) Delete(c *gin.Context) {
 }
 
 func validateSlug(slug string) error {
-	if !slugRegex.MatchString(slug) {
-		return errors.New("slug must be 3-63 lowercase DNS-safe characters (a-z, 0-9, internal hyphens)")
-	}
 	if _, blocked := reservedSlugs[slug]; blocked {
 		return fmt.Errorf("slug %q is reserved", slug)
+	}
+	if !slugRegex.MatchString(slug) {
+		return errors.New("slug must be 8-63 lowercase DNS-safe characters (a-z, 0-9, internal hyphens)")
+	}
+	return nil
+}
+
+func validateHMACEnforce(enforce bool, provider string, hasSecret bool, headerName *string) error {
+	if !enforce {
+		return nil
+	}
+	if provider == "" || provider == "none" {
+		return errors.New("hmac_enforce requires hmac_provider other than none")
+	}
+	if !hasSecret {
+		return errors.New("hmac_enforce requires a configured hmac_secret")
+	}
+	if provider == "generic" && (headerName == nil || strings.TrimSpace(*headerName) == "") {
+		return errors.New("hmac_enforce with generic provider requires hmac_header_name")
 	}
 	return nil
 }

@@ -26,6 +26,7 @@ type Endpoint struct {
 	HMACProvider        string     `json:"hmac_provider"`
 	HMACHeaderName      *string    `json:"hmac_header_name,omitempty"`
 	EncryptedHMACSecret []byte     `json:"-"`
+	HMACEnforce         bool       `json:"hmac_enforce"`
 	RedactJSONPaths     []string   `json:"redact_json_paths"`
 	MaskedHeaders       []string   `json:"masked_headers"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
@@ -95,7 +96,7 @@ func (r *Repository) CreateSandboxEndpoint(ctx context.Context, slug, name strin
 		INSERT INTO endpoints (slug, name, is_sandbox, expires_at)
 		VALUES ($1, $2, true, $3)
 		RETURNING id, user_id, slug, name, is_sandbox, offline_status_code,
-		          hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		          hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		          redact_json_paths, masked_headers, expires_at, created_at, updated_at
 	`
 	row := r.pool.QueryRow(ctx, q, slug, name, expiresAt)
@@ -106,7 +107,7 @@ func (r *Repository) CreateSandboxEndpoint(ctx context.Context, slug, name strin
 func (r *Repository) GetEndpointBySlug(ctx context.Context, slug string) (*Endpoint, error) {
 	const q = `
 		SELECT id, user_id, slug, name, is_sandbox, offline_status_code,
-		       hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		       hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		       redact_json_paths, masked_headers, expires_at, created_at, updated_at
 		FROM endpoints
 		WHERE slug = $1
@@ -123,7 +124,7 @@ func (r *Repository) GetEndpointBySlug(ctx context.Context, slug string) (*Endpo
 func (r *Repository) GetEndpointByID(ctx context.Context, id string) (*Endpoint, error) {
 	const q = `
 		SELECT id, user_id, slug, name, is_sandbox, offline_status_code,
-		       hmac_provider, hmac_header_name, encrypted_hmac_secret,
+		       hmac_provider, hmac_header_name, encrypted_hmac_secret, hmac_enforce,
 		       redact_json_paths, masked_headers, expires_at, created_at, updated_at
 		FROM endpoints
 		WHERE id = $1
@@ -273,7 +274,7 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 		       e.raw_body, e.body_size_bytes, e.content_type, e.source_ip,
 		       e.hmac_verified, e.is_redacted, e.delivery_state, e.received_at, e.expires_at,
 		       ep.id, ep.user_id, ep.slug, ep.name, ep.is_sandbox, ep.offline_status_code,
-		       ep.hmac_provider, ep.hmac_header_name, ep.encrypted_hmac_secret,
+		       ep.hmac_provider, ep.hmac_header_name, ep.encrypted_hmac_secret, ep.hmac_enforce,
 		       ep.redact_json_paths, ep.masked_headers, ep.expires_at, ep.created_at, ep.updated_at
 		FROM events e
 		JOIN endpoints ep ON ep.id = e.endpoint_id
@@ -282,18 +283,18 @@ func (r *Repository) GetEventByID(ctx context.Context, id string) (*Event, *Endp
 		  AND (ep.expires_at IS NULL OR ep.expires_at > now())
 	`
 	var (
-		ev           Event
-		ep           Endpoint
-		headersJSON  []byte
-		redactJSON   []byte
-		maskedJSON   []byte
+		ev          Event
+		ep          Endpoint
+		headersJSON []byte
+		redactJSON  []byte
+		maskedJSON  []byte
 	)
 	err := r.pool.QueryRow(ctx, q, id).Scan(
 		&ev.ID, &ev.EndpointID, &ev.Method, &ev.Subpath, &ev.QueryString, &headersJSON,
 		&ev.RawBody, &ev.BodySizeBytes, &ev.ContentType, &ev.SourceIP,
 		&ev.HMACVerified, &ev.IsRedacted, &ev.DeliveryState, &ev.ReceivedAt, &ev.ExpiresAt,
 		&ep.ID, &ep.UserID, &ep.Slug, &ep.Name, &ep.IsSandbox, &ep.OfflineStatusCode,
-		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret,
+		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret, &ep.HMACEnforce,
 		&redactJSON, &maskedJSON, &ep.ExpiresAt, &ep.CreatedAt, &ep.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -325,7 +326,7 @@ func scanEndpoint(row pgx.Row) (*Endpoint, error) {
 	)
 	err := row.Scan(
 		&ep.ID, &ep.UserID, &ep.Slug, &ep.Name, &ep.IsSandbox, &ep.OfflineStatusCode,
-		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret,
+		&ep.HMACProvider, &ep.HMACHeaderName, &ep.EncryptedHMACSecret, &ep.HMACEnforce,
 		&redactJSON, &maskedJSON, &ep.ExpiresAt, &ep.CreatedAt, &ep.UpdatedAt,
 	)
 	if err != nil {

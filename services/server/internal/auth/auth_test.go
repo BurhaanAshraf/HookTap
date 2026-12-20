@@ -252,6 +252,7 @@ func (s *memStore) CreateEndpoint(_ context.Context, p db.CreateEndpointParams) 
 		HMACProvider:        p.HMACProvider,
 		HMACHeaderName:      p.HMACHeaderName,
 		EncryptedHMACSecret: append([]byte(nil), p.EncryptedHMACSecret...),
+		HMACEnforce:         p.HMACEnforce,
 		RedactJSONPaths:     p.RedactJSONPaths,
 		MaskedHeaders:       p.MaskedHeaders,
 		CreatedAt:           time.Now().UTC(),
@@ -274,6 +275,7 @@ func (s *memStore) UpdateEndpoint(_ context.Context, p db.UpdateEndpointParams) 
 	ep.HMACProvider = p.HMACProvider
 	ep.HMACHeaderName = p.HMACHeaderName
 	ep.EncryptedHMACSecret = append([]byte(nil), p.EncryptedHMACSecret...)
+	ep.HMACEnforce = p.HMACEnforce
 	ep.RedactJSONPaths = p.RedactJSONPaths
 	ep.MaskedHeaders = p.MaskedHeaders
 	ep.UpdatedAt = time.Now().UTC()

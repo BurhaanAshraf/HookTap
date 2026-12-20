@@ -62,6 +62,7 @@ export interface Endpoint {
   hmac_provider: HMACProvider;
   hmac_header_name?: string;
   has_hmac_secret: boolean;
+  hmac_enforce: boolean;
   redact_json_paths: string[];
   masked_headers: string[];
   expires_at?: string;
@@ -76,6 +77,7 @@ export interface CreateEndpointPayload {
   hmac_provider?: HMACProvider;
   hmac_header_name?: string;
   hmac_secret?: string;
+  hmac_enforce?: boolean;
 }
 
 export interface UpdateEndpointPayload {
@@ -84,9 +86,12 @@ export interface UpdateEndpointPayload {
   hmac_provider?: HMACProvider;
   hmac_header_name?: string;
   hmac_secret?: string;
+  hmac_enforce?: boolean;
   redact_json_paths?: string[];
   masked_headers?: string[];
 }
+
+export type PatchEndpointInput = UpdateEndpointPayload;
 
 export interface SandboxEndpoint {
   id: string;

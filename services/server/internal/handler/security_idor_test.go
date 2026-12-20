@@ -198,6 +198,7 @@ func (s *fullMemStore) CreateEndpoint(_ context.Context, p db.CreateEndpointPara
 		HMACProvider:        p.HMACProvider,
 		HMACHeaderName:      p.HMACHeaderName,
 		EncryptedHMACSecret: append([]byte(nil), p.EncryptedHMACSecret...),
+		HMACEnforce:         p.HMACEnforce,
 		RedactJSONPaths:     p.RedactJSONPaths,
 		MaskedHeaders:       p.MaskedHeaders,
 	}
@@ -216,6 +217,7 @@ func (s *fullMemStore) UpdateEndpoint(_ context.Context, p db.UpdateEndpointPara
 	ep.HMACProvider = p.HMACProvider
 	ep.HMACHeaderName = p.HMACHeaderName
 	ep.EncryptedHMACSecret = append([]byte(nil), p.EncryptedHMACSecret...)
+	ep.HMACEnforce = p.HMACEnforce
 	ep.RedactJSONPaths = p.RedactJSONPaths
 	ep.MaskedHeaders = p.MaskedHeaders
 	return ep, nil
@@ -349,6 +351,7 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 		OfflineStatusCode:   202,
 		HMACProvider:        "stripe",
 		EncryptedHMACSecret: encSec,
+		HMACEnforce:         true,
 		MaskedHeaders:       []string{"authorization"},
 	}
 	store.endpoints[epA.ID] = epA
@@ -404,6 +407,7 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 	}{
 		{"get_endpoint", http.MethodGet, "/api/v1/endpoints/ep-alice", ""},
 		{"patch_endpoint", http.MethodPatch, "/api/v1/endpoints/ep-alice", `{"name":"pwned"}`},
+		{"patch_endpoint_hmac_enforce", http.MethodPatch, "/api/v1/endpoints/ep-alice", `{"hmac_enforce":false}`},
 		{"delete_endpoint", http.MethodDelete, "/api/v1/endpoints/ep-alice", ""},
 		{"list_events", http.MethodGet, "/api/v1/endpoints/ep-alice/events", ""},
 		{"get_event", http.MethodGet, "/api/v1/events/ev-alice", ""},
@@ -455,6 +459,10 @@ func TestCrossTenantIDORMatrix(t *testing.T) {
 		if w2.Code != http.StatusNotFound {
 			t.Errorf("UserB bearer IDOR %s: got %d, want 404 (body=%s)", tc.name, w2.Code, w2.Body.String())
 		}
+	}
+
+	if !epA.HMACEnforce {
+		t.Fatalf("UserB IDOR mutated UserA hmac_enforce to false")
 	}
 
 	// Verify User B WS tunnel connection to User A's slug fails with WS close 4003.

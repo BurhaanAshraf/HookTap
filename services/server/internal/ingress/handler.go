@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"mime"
 	"net"
@@ -288,19 +289,11 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	}
 
 	headers := StripHopByHopHeaders(c.Request.Header)
-	var hmacVerified *bool
-	if !ep.IsSandbox && ep.HMACProvider != "" && ep.HMACProvider != htmac.ProviderNone && len(ep.EncryptedHMACSecret) > 0 && h.cipher != nil {
-		if secret, decErr := h.cipher.Decrypt(ep.EncryptedHMACSecret); decErr == nil {
-			headerName := ""
-			if ep.HMACHeaderName != nil {
-				headerName = *ep.HMACHeaderName
-			}
-			verified, vErr := htmac.Verify(ep.HMACProvider, headerName, secret, headers, rawBody)
-			clear(secret)
-			if vErr == nil {
-				hmacVerified = &verified
-			}
-		}
+	hmacVerified, hmacRejectReason := h.verifyIngressHMAC(ep, headers, rawBody)
+	if hmacRejectReason != "" {
+		log.Printf("ingress: rejecting webhook for endpoint id=%q slug=%q: hmac enforcement failed (%s)", ep.ID, ep.Slug, hmacRejectReason)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature"})
+		return
 	}
 
 	contentType := c.GetHeader("Content-Type")
@@ -405,6 +398,63 @@ func (h *Handler) HandleIngress(c *gin.Context, slug, subpath string) {
 	if len(res.Body) > 0 && c.Request.Method != http.MethodHead && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {
 		_, _ = c.Writer.Write(res.Body)
 	}
+}
+
+func (h *Handler) verifyIngressHMAC(ep *db.Endpoint, headers map[string][]string, rawBody []byte) (hmacVerified *bool, rejectReason string) {
+	if ep.IsSandbox {
+		return nil, ""
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(ep.HMACProvider))
+	if !ep.HMACEnforce {
+		if provider == "" || provider == htmac.ProviderNone || len(ep.EncryptedHMACSecret) == 0 || h.cipher == nil {
+			return nil, ""
+		}
+		secret, decErr := h.cipher.Decrypt(ep.EncryptedHMACSecret)
+		if decErr != nil {
+			return nil, ""
+		}
+		defer clear(secret)
+
+		headerName := ""
+		if ep.HMACHeaderName != nil {
+			headerName = *ep.HMACHeaderName
+		}
+		verified, vErr := htmac.Verify(provider, headerName, secret, headers, rawBody)
+		if vErr == nil {
+			return &verified, ""
+		}
+		return nil, ""
+	}
+
+	// Strict enforcement mode: fail closed on any missing/undecryptable config, error, or invalid signature.
+	if provider == "" || provider == htmac.ProviderNone {
+		return nil, "provider_not_configured"
+	}
+	if len(ep.EncryptedHMACSecret) == 0 {
+		return nil, "secret_not_configured"
+	}
+	if h.cipher == nil {
+		return nil, "cipher_not_configured"
+	}
+	secret, decErr := h.cipher.Decrypt(ep.EncryptedHMACSecret)
+	if decErr != nil {
+		return nil, "secret_decrypt_failed"
+	}
+	defer clear(secret)
+
+	headerName := ""
+	if ep.HMACHeaderName != nil {
+		headerName = *ep.HMACHeaderName
+	}
+	verified, vErr := htmac.Verify(provider, headerName, secret, headers, rawBody)
+	if vErr != nil {
+		return nil, "verify_error"
+	}
+	if !verified {
+		return nil, "signature_mismatch"
+	}
+	return &verified, ""
 }
 
 func (h *Handler) enforceNonSandboxLimits(c *gin.Context, ctx context.Context, endpointID string) bool {

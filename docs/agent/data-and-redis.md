@@ -4,6 +4,7 @@
 - `db.Connect(ctx, databaseURL)` — `pgxpool` (`MaxConns=25`, `MinConns=2`, `MaxConnLifetime=30m`, `MaxConnIdleTime=5m`).
 - `db.RunMigrations(ctx, pool, migrationsDir)` — Tracks applied `*.sql` files in `schema_migrations`, applies each in a transaction.
 - `migrations/0001_init.sql` — 7 tables: `users`, `sessions`, `cli_tokens`, `device_codes`, `endpoints`, `events`, `delivery_attempts` + indexes.
+- `migrations/0002_hmac_enforce.sql` — Additive migration adding `endpoints.hmac_enforce BOOLEAN NOT NULL DEFAULT FALSE`.
 
 ## Repository Methods (`services/server/internal/db/`)
 - **Sandbox & Events (`repo.go`):** `CreateSandboxEndpoint`, `GetEndpointBySlug`, `GetEndpointByID`, `CountEventsByEndpoint`, `InsertEvent`, `ListEvents` (NUL-safe `LATIN1` binary search via `position(decode('00','hex'))` + hex-pair filter), `GetEventByID` (filters expired events & expired sandbox endpoints). All UUID lookups map PG `22P02` → `ErrInvalidID`.
@@ -14,7 +15,7 @@
   - `CreateDeviceCode` (normalizes `user_code` trim+uppercase).
   - `ApproveDeviceCodeWithToken` — **Single DB transaction**: `UPDATE device_codes ... WHERE user_code = $3 AND status = 'pending' AND expires_at > now()`, then `INSERT INTO cli_tokens` only if 1 row updated.
   - `ConsumeDeviceCode` — **Single DB transaction (`SELECT ... FOR UPDATE OF dc`)**: transitions `approved → consumed` and wipes `issued_token_enc = NULL` atomically.
-- **Endpoint CRUD (`endpoints_repo.go`):** `ListEndpointsByUser`, `CreateEndpoint` (maps PG `23505` → `ErrSlugTaken`), `UpdateEndpoint` (`WHERE id = $8 AND user_id = $9 AND is_sandbox = false`), `DeleteEndpoint` (`WHERE id = $1 AND user_id = $2 AND is_sandbox = false`).
+- **Endpoint CRUD (`endpoints_repo.go`):** `ListEndpointsByUser`, `CreateEndpoint` (maps PG `23505` → `ErrSlugTaken`), `UpdateEndpoint` (`WHERE id = $9 AND user_id = $10 AND is_sandbox = false`), `DeleteEndpoint` (`WHERE id = $1 AND user_id = $2 AND is_sandbox = false`). All `Endpoint` queries plumb `hmac_enforce`.
 - **Delivery Attempts (`attempts_repo.go`):** `InsertDeliveryAttempt` (`trigger_type` in `'live'|'buffer_drain'|'manual_replay'|'edited_replay'|'scheduled_replay'|'burst_test'`), `UpdateEventDeliveryState`, `ListDeliveryAttemptsByEvent` (ordered `attempted_at DESC, id DESC`).
 - **Retention & Bulk Verification (`retention_repo.go`):** `DeleteExpiredEvents` (`WHERE expires_at < now()`), `DeleteExpiredSandboxEndpoints` (`WHERE is_sandbox = true AND expires_at < now()`), `GetEventsByIDsForEndpoint` (`ANY($2::uuid[])`, maps PG `22P02` → `ErrInvalidID`).
 

@@ -27,6 +27,7 @@ const sampleEndpoint: Endpoint = {
   offline_status_code: 202,
   hmac_provider: "stripe",
   has_hmac_secret: true,
+  hmac_enforce: false,
   redact_json_paths: [],
   masked_headers: ["authorization"],
   created_at: "2026-01-01T00:00:00Z",

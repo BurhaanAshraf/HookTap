@@ -19,9 +19,10 @@
 
 ## Endpoint Ownership, Slug Hygiene & API Caps (`internal/handler/endpoints.go`, `middleware.go`)
 - Strict ownership (`endpoint.UserID == authUser.ID`) on `/api/v1/endpoints/:id`, `/events`, `/events/:id`, and `/stream` (non-sandbox returns `404` to non-owners, `401` to unauthenticated; sandbox endpoints remain public; expired events/sandboxes return `404`).
-- Custom slugs validated against `^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$` and blocked against reserved names (`api`, `in`, `auth`, `ws`, `healthz`, `dashboard`, `device`, `www`, `admin`).
+- Custom slugs validated against `^[a-z0-9][a-z0-9-]{6,61}[a-z0-9]$` (**8–63 chars**, raised from 3 in Finding 3; auto-generated `ep-<12 hex>` and existing shorter DB slugs remain routable) and blocked against reserved names (`api`, `in`, `auth`, `ws`, `healthz`, `dashboard`, `device`, `www`, `admin`).
 - `hmac_header_name` validated as RFC 9110 `tchar` token (1–128 chars) and blocked from colliding with `Host`, `Content-Length`, or hop-by-hop headers.
-- `hmac_secret` encrypted via AES-256-GCM on create/patch; `PATCH` uses `*string` (`nil` preserves existing secret, `""` clears it); responses expose `has_hmac_secret: bool` only.
+- `hmac_secret` encrypted via AES-256-GCM on create/patch; `PATCH` uses `*string` (`nil` preserves existing secret, `""` clears it); responses expose `has_hmac_secret: bool` and `hmac_enforce: bool` only.
+- **Opt-in HMAC Enforcement (Finding 3):** `Create` and `Patch` evaluate the effective post-change state and return `400` if `hmac_enforce == true` while `hmac_provider == "none"`, no non-empty secret is configured, or `hmac_provider == "generic"` without `hmac_header_name`. At `/in/*` ingress (`!ep.IsSandbox && ep.HMACEnforce`), `verifyIngressHMAC` fails closed (`401 {"error":"invalid webhook signature"}`, logs endpoint ID/slug + reason without secret, skips DB insert / tunnel forward / SSE publish) on missing/undecryptable secret, unconfigured provider, verify error, or signature mismatch; `hmac_enforce == false` keeps capture-and-forward (`hmac_verified = false`).
 - Control-plane JSON routes enforce `MaxJSONBodyMiddleware(1 MiB)` (`http.MaxBytesReader`) returning `413` on `*http.MaxBytesError`; `router.SetTrustedProxies(cfg.TrustedProxies)` defaults to `nil` (anti-spoofing).
 
 ## Raw-Byte Preservation, Ingress Passthrough Isolation & Web/CLI Safety

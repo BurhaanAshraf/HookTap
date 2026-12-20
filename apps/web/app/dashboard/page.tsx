@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import DashboardCliSetup from "@/components/DashboardCliSetup";
+import HmacEnforceToggle from "@/components/HmacEnforceToggle";
 import {
   createEndpoint,
   deleteEndpoint,
@@ -15,6 +16,7 @@ import {
   type CreateEndpointPayload,
   type Endpoint,
 } from "@/lib/api";
+import { canEnableHmacEnforce } from "@/lib/hmac-enforce";
 
 export default function DashboardPage() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -31,6 +33,7 @@ export default function DashboardPage() {
   const [hmacProvider, setHmacProvider] = useState<CreateEndpointPayload["hmac_provider"]>("none");
   const [hmacHeaderName, setHmacHeaderName] = useState("");
   const [hmacSecret, setHmacSecret] = useState("");
+  const [hmacEnforce, setHmacEnforce] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -63,10 +66,12 @@ export default function DashboardPage() {
     setCreating(true);
     setCreateError(null);
     try {
+      const effectiveEnforce = canEnableHmacEnforce(hmacProvider, hmacSecret !== "") && hmacEnforce;
       const payload: CreateEndpointPayload = {
         name: name.trim(),
         offline_status_code: offlineStatusCode,
         hmac_provider: hmacProvider,
+        hmac_enforce: effectiveEnforce,
       };
       if (slug.trim()) payload.slug = slug.trim().toLowerCase();
       if (hmacProvider === "generic" && hmacHeaderName.trim()) {
@@ -83,6 +88,7 @@ export default function DashboardPage() {
       setHmacProvider("none");
       setHmacHeaderName("");
       setHmacSecret("");
+      setHmacEnforce(false);
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : "Failed to create endpoint");
     } finally {
@@ -236,6 +242,7 @@ export default function DashboardPage() {
                       {ep.hmac_provider !== "none" && (
                         <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
                           HMAC: {ep.hmac_provider} {ep.has_hmac_secret ? "✓" : "(no secret)"}
+                          {ep.hmac_enforce ? " · enforced" : ""}
                         </span>
                       )}
                     </div>
@@ -305,7 +312,7 @@ export default function DashboardPage() {
 
               <div>
                 <label className="block text-xs font-medium text-zinc-400">
-                  Custom Slug (optional, lowercase DNS-safe)
+                  Custom Slug (optional, 8–63 lowercase DNS-safe chars)
                 </label>
                 <input
                   type="text"
@@ -333,9 +340,13 @@ export default function DashboardPage() {
                   <label className="block text-xs font-medium text-zinc-400">HMAC Provider</label>
                   <select
                     value={hmacProvider}
-                    onChange={(e) =>
-                      setHmacProvider(e.target.value as CreateEndpointPayload["hmac_provider"])
-                    }
+                    onChange={(e) => {
+                      const nextProvider = e.target.value as CreateEndpointPayload["hmac_provider"];
+                      setHmacProvider(nextProvider);
+                      if (nextProvider === "none") {
+                        setHmacEnforce(false);
+                      }
+                    }}
                     className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
                   >
                     <option value="none">None</option>
@@ -368,12 +379,25 @@ export default function DashboardPage() {
                   <input
                     type="password"
                     value={hmacSecret}
-                    onChange={(e) => setHmacSecret(e.target.value)}
+                    onChange={(e) => {
+                      setHmacSecret(e.target.value);
+                      if (e.target.value === "") {
+                        setHmacEnforce(false);
+                      }
+                    }}
                     placeholder="whsec_..."
                     className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100"
                   />
                 </div>
               )}
+
+              <HmacEnforceToggle
+                id="create-hmac-enforce-toggle"
+                provider={hmacProvider}
+                hasEffectiveSecret={hmacSecret !== ""}
+                enforced={hmacEnforce}
+                onChange={setHmacEnforce}
+              />
 
               {createError && (
                 <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
