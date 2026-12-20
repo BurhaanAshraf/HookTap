@@ -287,3 +287,52 @@ func TestIngressRateLimitAndDailyCapConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestStripeTimestampToleranceConfig(t *testing.T) {
+	t.Run("defaults_to_300_seconds", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("STRIPE_TIMESTAMP_TOLERANCE_SEC", "")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(): %v", err)
+		}
+		if cfg.StripeTimestampToleranceSec != 300 {
+			t.Fatalf("StripeTimestampToleranceSec = %d, want 300", cfg.StripeTimestampToleranceSec)
+		}
+	})
+
+	t.Run("explicit_zero_disables_and_positive_overrides", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("STRIPE_TIMESTAMP_TOLERANCE_SEC", "0")
+		cfgZero, err := Load()
+		if err != nil {
+			t.Fatalf("Load(0): %v", err)
+		}
+		if cfgZero.StripeTimestampToleranceSec != 0 {
+			t.Fatalf("StripeTimestampToleranceSec = %d, want 0", cfgZero.StripeTimestampToleranceSec)
+		}
+
+		t.Setenv("STRIPE_TIMESTAMP_TOLERANCE_SEC", "600")
+		cfg600, err := Load()
+		if err != nil {
+			t.Fatalf("Load(600): %v", err)
+		}
+		if cfg600.StripeTimestampToleranceSec != 600 {
+			t.Fatalf("StripeTimestampToleranceSec = %d, want 600", cfg600.StripeTimestampToleranceSec)
+		}
+	})
+
+	t.Run("negative_or_invalid_falls_back_to_300", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		for _, bad := range []string{"-1", "-300", "invalid"} {
+			t.Setenv("STRIPE_TIMESTAMP_TOLERANCE_SEC", bad)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(%q): %v", bad, err)
+			}
+			if cfg.StripeTimestampToleranceSec != 300 {
+				t.Fatalf("Load(%q): got %d, want 300", bad, cfg.StripeTimestampToleranceSec)
+			}
+		}
+	})
+}

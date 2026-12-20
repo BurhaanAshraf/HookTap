@@ -45,6 +45,7 @@ type Config struct {
 	IngressRateLimitPerEndpointPerMin int
 	IngressRateLimitPerIPPerMin       int
 	MaxEventsPerEndpointPerDay        int
+	StripeTimestampToleranceSec       int
 
 	Dispatcher             string
 	SchedulerAPIURL        string
@@ -126,6 +127,7 @@ func Load() (*Config, error) {
 		IngressRateLimitPerEndpointPerMin: getEnvPositiveInt("INGRESS_RATE_LIMIT_PER_ENDPOINT_PER_MIN", 600),
 		IngressRateLimitPerIPPerMin:       getEnvPositiveInt("INGRESS_RATE_LIMIT_PER_IP_PER_MIN", 120),
 		MaxEventsPerEndpointPerDay:        getEnvPositiveInt("MAX_EVENTS_PER_ENDPOINT_PER_DAY", 10000),
+		StripeTimestampToleranceSec:       getEnvNonNegativeInt("STRIPE_TIMESTAMP_TOLERANCE_SEC", 300),
 		Dispatcher:                        strings.ToLower(strings.TrimSpace(getEnv("DISPATCHER", "redis"))),
 		SchedulerAPIURL:                   os.Getenv("SCHEDULER_API_URL"),
 		SchedulerAPIKey:                   os.Getenv("SCHEDULER_API_KEY"),
@@ -229,6 +231,18 @@ func getEnvInt(key string, fallback int) int {
 func getEnvPositiveInt(key string, fallback int) int {
 	n := getEnvInt(key, fallback)
 	if n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func getEnvNonNegativeInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
 		return fallback
 	}
 	return n

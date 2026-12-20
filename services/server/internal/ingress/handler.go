@@ -37,6 +37,7 @@ const (
 	DefaultIngressRateLimitPerIPPerMin       = 120
 	DefaultMaxEventsPerEndpointPerDay        = 10000
 	IngressDailyCapTTL                       = 48 * time.Hour
+	DefaultStripeTimestampTolerance          = 300 * time.Second
 
 	ingressSandboxCSP    = "sandbox; default-src 'none'"
 	neutralizedMediaType = "text/plain; charset=utf-8"
@@ -105,6 +106,7 @@ type Handler struct {
 	rateLimitPerEndpointPerMin int
 	rateLimitPerIPPerMin       int
 	maxEventsPerEndpointPerDay int
+	stripeTolerance            time.Duration
 	now                        func() time.Time
 }
 
@@ -125,6 +127,7 @@ func NewHandler(store Store, limiter RateLimiter, publisher EventPublisher, maxB
 		rateLimitPerEndpointPerMin: DefaultIngressRateLimitPerEndpointPerMin,
 		rateLimitPerIPPerMin:       DefaultIngressRateLimitPerIPPerMin,
 		maxEventsPerEndpointPerDay: DefaultMaxEventsPerEndpointPerDay,
+		stripeTolerance:            DefaultStripeTimestampTolerance,
 		now:                        time.Now,
 	}
 }
@@ -171,7 +174,18 @@ func (h *Handler) WithIngressLimits(perEndpointPerMin, perIPPerMin, maxEventsPer
 	return h
 }
 
-// WithClock overrides the clock used for daily UTC bucket keys and Retry-After calculation.
+// WithStripeTimestampTolerance sets the allowed past/future clock skew for Stripe-Signature
+// timestamps on live ingress. A zero (or negative) duration disables the timestamp age check.
+func (h *Handler) WithStripeTimestampTolerance(tol time.Duration) *Handler {
+	if tol <= 0 {
+		h.stripeTolerance = 0
+		return h
+	}
+	h.stripeTolerance = tol
+	return h
+}
+
+// WithClock overrides the clock used for daily UTC bucket keys, Stripe tolerance, and Retry-After calculation.
 func (h *Handler) WithClock(fn func() time.Time) *Handler {
 	if fn != nil {
 		h.now = fn
@@ -420,7 +434,10 @@ func (h *Handler) verifyIngressHMAC(ep *db.Endpoint, headers map[string][]string
 		if ep.HMACHeaderName != nil {
 			headerName = *ep.HMACHeaderName
 		}
-		verified, vErr := htmac.Verify(provider, headerName, secret, headers, rawBody)
+		verified, vErr := htmac.VerifyWithOptions(provider, headerName, secret, headers, rawBody, htmac.VerifyOptions{
+			Now:             h.now(),
+			StripeTolerance: h.stripeTolerance,
+		})
 		if vErr == nil {
 			return &verified, ""
 		}
@@ -447,7 +464,10 @@ func (h *Handler) verifyIngressHMAC(ep *db.Endpoint, headers map[string][]string
 	if ep.HMACHeaderName != nil {
 		headerName = *ep.HMACHeaderName
 	}
-	verified, vErr := htmac.Verify(provider, headerName, secret, headers, rawBody)
+	verified, vErr := htmac.VerifyWithOptions(provider, headerName, secret, headers, rawBody, htmac.VerifyOptions{
+		Now:             h.now(),
+		StripeTolerance: h.stripeTolerance,
+	})
 	if vErr != nil {
 		return nil, "verify_error"
 	}

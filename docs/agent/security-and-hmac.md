@@ -40,7 +40,8 @@
 ## HMAC Verification & Re-Signing (`services/server/internal/hmac/hmac.go`)
 - **Providers & formats (constant-time `hmac.Equal` on decoded 32-byte digests over exact `raw_body` bytes):**
   - `github`: `X-Hub-Signature-256` = `sha256=<hex(HMAC-SHA256(secret, raw_body))>`
-  - `stripe`: `Stripe-Signature` = `t=<unix_ts>,v1=<hex(HMAC-SHA256(secret, ts + "." + raw_body))>` (trims whitespace around `k=v`, requires positive numeric `t=`, accepts multiple `v1=` values; re-sign uses fresh Unix timestamp via injectable clock)
+  - `stripe`: `Stripe-Signature` = `t=<unix_ts>,v1=<hex(HMAC-SHA256(secret, ts + "." + raw_body))>` (trims whitespace around `k=v`, requires positive numeric `t=`, accepts multiple `v1=` values; re-sign uses fresh Unix timestamp via injectable clock).
+  - **Stripe Timestamp Tolerance (`VerifyOptions` / `VerifyWithOptions`, Finding 4):** `Verify(...)` wraps `VerifyWithOptions(..., VerifyOptions{})` (`StripeTolerance == 0` disables age check so replaying older stored events still works). Live ingress calls `VerifyWithOptions` with `STRIPE_TIMESTAMP_TOLERANCE_SEC` (default `300`, `0` disables) enforcing past + future skew via overflow-safe Unix-second bounds (`minAllowed = now.Add(-tol).Unix()`, `maxAllowed = now.Add(tol).Unix()`, saturated against `int64` wrap) rather than `abs(now.Sub(ts))`.
   - `razorpay`: `X-Razorpay-Signature` = `<hex(HMAC-SHA256(secret, raw_body))>`
   - `generic`: `<endpoint.hmac_header_name>` = `sha256=<hex(HMAC-SHA256(secret, raw_body))>` (returns `ErrMissingHeaderName` if header name is blank)
 - **Secret handling:** `endpoint.EncryptedHMACSecret` is decrypted on demand at ingress verification or `resign_with_secret: true` replay, cleared immediately via `defer clear(secret)`, and never logged or serialized.

@@ -1,6 +1,8 @@
 package hmac
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,6 +46,8 @@ func TestHMACFirstHeaderValueDeterministic(t *testing.T) {
 func FuzzHMACVerifyAndSign(f *testing.F) {
 	f.Add("github", "", "secret", "X-Hub-Signature-256", "sha256=deadbeef", []byte(`{"a":1}`), int64(1735000000))
 	f.Add("stripe", "", "whsec_123", "Stripe-Signature", "t=1735000000,v1=abcd,v1=0000", []byte(`{"a":1}`), int64(1735000000))
+	f.Add("stripe", "", "whsec_123", "Stripe-Signature", "t=12000000000,v1=abcd", []byte(`{"a":1}`), int64(1735000000))
+	f.Add("stripe", "", "whsec_123", "Stripe-Signature", "t=9223372036854775807,v1=abcd", []byte(`{"a":1}`), int64(1735000000))
 	f.Add("stripe", "", "whsec_123", "Stripe-Signature", "t=+123, v1=abcd", []byte{0x00, 0xff}, int64(-1))
 	f.Add("razorpay", "", "rzp_sec", "X-Razorpay-Signature", "0123456789abcdef", []byte{}, int64(0))
 	f.Add("generic", "X-Custom-Sig", "gen_sec", "x-custom-sig", "sha256=1234", []byte("raw"), int64(9223372036854775807))
@@ -59,17 +63,49 @@ func FuzzHMACVerifyAndSign(f *testing.F) {
 			headers[hdrKey] = []string{hdrVal}
 		}
 
-		// Verify must never panic on malformed headers/secrets/providers.
-		_, _ = Verify(provider, headerName, []byte(secret), headers, rawBody)
-
-		// Sign must never panic; if Sign succeeds with positive timestamp, Verify must succeed on exact rawBody.
 		now := time.Unix(unixTS, 0).UTC()
+
+		// Verify and VerifyWithOptions must never panic on malformed headers/secrets/providers/timestamps.
+		_, _ = Verify(provider, headerName, []byte(secret), headers, rawBody)
+		_, _ = VerifyWithOptions(provider, headerName, []byte(secret), headers, rawBody, VerifyOptions{
+			Now:             now,
+			StripeTolerance: 5 * time.Minute,
+		})
+
+		// Sign must never panic; if Sign succeeds with positive timestamp, Verify and VerifyWithOptions
+		// at the signing timestamp must succeed on exact rawBody.
 		signed, _, _, err := Sign(provider, headerName, []byte(secret), headers, rawBody, now)
 		if err == nil && unixTS > 0 {
 			ok, vErr := Verify(provider, headerName, []byte(secret), signed, rawBody)
 			if vErr != nil || !ok {
 				t.Fatalf("Sign->Verify round-trip failed for provider=%q header=%q unixTS=%d: ok=%v err=%v",
 					provider, headerName, unixTS, ok, vErr)
+			}
+			okOpt, vOptErr := VerifyWithOptions(provider, headerName, []byte(secret), signed, rawBody, VerifyOptions{
+				Now:             now,
+				StripeTolerance: 5 * time.Minute,
+			})
+			if vOptErr != nil || !okOpt {
+				t.Fatalf("Sign->VerifyWithOptions(now) failed for provider=%q unixTS=%d: ok=%v err=%v",
+					provider, unixTS, okOpt, vOptErr)
+			}
+
+			if strings.EqualFold(strings.TrimSpace(provider), ProviderStripe) && unixTS >= 302 && unixTS <= math.MaxInt64-302 {
+				pastNow := time.Unix(unixTS+301, 0).UTC()
+				if okStale, errStale := VerifyWithOptions(provider, headerName, []byte(secret), signed, rawBody, VerifyOptions{
+					Now:             pastNow,
+					StripeTolerance: 5 * time.Minute,
+				}); errStale != nil || okStale {
+					t.Fatalf("expected stale Stripe sig (ts=%d, now=%d) to fail, got ok=%v err=%v", unixTS, pastNow.Unix(), okStale, errStale)
+				}
+
+				futureNow := time.Unix(unixTS-301, 0).UTC()
+				if okFuture, errFuture := VerifyWithOptions(provider, headerName, []byte(secret), signed, rawBody, VerifyOptions{
+					Now:             futureNow,
+					StripeTolerance: 5 * time.Minute,
+				}); errFuture != nil || okFuture {
+					t.Fatalf("expected future-skewed Stripe sig (ts=%d, now=%d) to fail, got ok=%v err=%v", unixTS, futureNow.Unix(), okFuture, errFuture)
+				}
 			}
 		}
 	})

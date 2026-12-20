@@ -479,9 +479,11 @@ func (b *stubBuffer) Push(_ context.Context, endpointID, eventID string) error {
 	return nil
 }
 
-func (b *stubBuffer) Pop(_ context.Context, _ string) (string, bool, error)  { return "", false, nil }
-func (b *stubBuffer) RequeueFront(_ context.Context, _, _ string) error      { return nil }
-func (b *stubBuffer) Len(_ context.Context, epID string) (int64, error)      { return int64(len(b.pushed[epID])), nil }
+func (b *stubBuffer) Pop(_ context.Context, _ string) (string, bool, error) { return "", false, nil }
+func (b *stubBuffer) RequeueFront(_ context.Context, _, _ string) error     { return nil }
+func (b *stubBuffer) Len(_ context.Context, epID string) (int64, error) {
+	return int64(len(b.pushed[epID])), nil
+}
 func (b *stubBuffer) LenMap(_ context.Context, _ []string) (map[string]int64, error) { return nil, nil }
 
 func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
@@ -515,14 +517,16 @@ func TestIngressHMACVerificationAndOfflineBuffering(t *testing.T) {
 		},
 	}
 
+	fixedNow := time.Unix(1700000500, 0).UTC()
 	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
 		WithTunnelForwarder(offlineFwd, store).
 		WithOfflineBuffer(buf).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithClock(func() time.Time { return fixedNow })
 	router := setupRouter(h, "")
 
 	rawBody := []byte("{  \"id\" : \"evt_123\" , \"amount\": 500 }\n")
-	signedHdrs, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1700000500, 0).UTC())
+	signedHdrs, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, fixedNow)
 	if err != nil || signedHdrs == nil {
 		t.Fatalf("sign stripe: %v", err)
 	}
@@ -600,13 +604,15 @@ func TestIngressRedactionAfterHMACPreservesLiveForward(t *testing.T) {
 		},
 	}
 
+	fixedNow := time.Unix(1730000100, 0).UTC()
 	h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2*1024*1024, 7).
 		WithTunnelForwarder(fwd, store).
-		WithCipher(cipher)
+		WithCipher(cipher).
+		WithClock(func() time.Time { return fixedNow })
 	router := setupRouter(h, "")
 
 	rawBody := []byte(`{"card":{"number":"4242-4242-4242-4242","brand":"visa"},"password":"hunter2","url":"https://a.test/?x=1&y=2"}`)
-	_, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, time.Unix(1730000100, 0).UTC())
+	_, hdrName, hdrVal, err := htmac.Sign("stripe", "", secret, nil, rawBody, fixedNow)
 	if err != nil {
 		t.Fatalf("sign stripe: %v", err)
 	}

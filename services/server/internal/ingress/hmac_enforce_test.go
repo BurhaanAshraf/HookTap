@@ -329,3 +329,143 @@ func TestIngressHMACEnforceFalseStillForwardsInvalidSignature(t *testing.T) {
 		t.Fatalf("expected hmac_verified=false, got %v", store.events[0].HMACVerified)
 	}
 }
+
+func TestIngressStripeTimestampTolerance(t *testing.T) {
+	cipher, err := crypto.NewCipherFromHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	secret := []byte("whsec_stripe_ingress_tol")
+	encSecret, _ := cipher.Encrypt(secret)
+	userID := "usr-stripe-tol"
+	fixedNow := time.Unix(1750000000, 0).UTC()
+	rawBody := []byte(`{"id":"evt_stripe_tol","amount":900}`)
+
+	signAt := func(ts time.Time) (string, string) {
+		_, hdrName, hdrVal, err := htmac.Sign(htmac.ProviderStripe, "", secret, nil, rawBody, ts)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		return hdrName, hdrVal
+	}
+
+	t.Run("stale_timestamp_marks_unverified_when_not_enforced", func(t *testing.T) {
+		ep := &db.Endpoint{
+			ID:                  "ep-stripe-info",
+			UserID:              &userID,
+			Slug:                "stripe-info-tol",
+			OfflineStatusCode:   202,
+			HMACProvider:        htmac.ProviderStripe,
+			EncryptedHMACSecret: encSecret,
+			HMACEnforce:         false,
+		}
+		store := newMemoryStore(ep)
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2<<20, 7).
+			WithCipher(cipher).
+			WithClock(func() time.Time { return fixedNow }).
+			WithStripeTimestampTolerance(300 * time.Second)
+		router := setupRouter(h, "")
+
+		hdrName, hdrVal := signAt(fixedNow.Add(-301 * time.Second))
+		req := httptest.NewRequest(http.MethodPost, "/in/stripe-info-tol", bytes.NewReader(rawBody))
+		req.Header.Set(hdrName, hdrVal)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 when enforce=false, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(store.events) != 1 || store.events[0].HMACVerified == nil || *store.events[0].HMACVerified {
+			t.Fatalf("expected stored event with hmac_verified=false for stale Stripe timestamp, got %+v", store.events)
+		}
+	})
+
+	t.Run("stale_and_future_timestamps_return_401_when_enforced", func(t *testing.T) {
+		ep := &db.Endpoint{
+			ID:                  "ep-stripe-strict",
+			UserID:              &userID,
+			Slug:                "stripe-strict-tol",
+			OfflineStatusCode:   202,
+			HMACProvider:        htmac.ProviderStripe,
+			EncryptedHMACSecret: encSecret,
+			HMACEnforce:         true,
+		}
+		store := newMemoryStore(ep)
+		pub := &memoryPublisher{}
+		var fwdCalls atomic.Int32
+		fwd := &stubForwarder{
+			fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				fwdCalls.Add(1)
+				return &tunnel.ForwardResult{StatusCode: http.StatusOK, AttemptStatus: "success"}, nil
+			},
+		}
+		h := NewHandler(store, newMemoryLimiter(), pub, 2<<20, 7).
+			WithTunnelForwarder(fwd, store).
+			WithCipher(cipher).
+			WithClock(func() time.Time { return fixedNow }).
+			WithStripeTimestampTolerance(300 * time.Second)
+		router := setupRouter(h, "")
+
+		// Past 301s and future 301s must both return 401 with zero DB/forward/SSE side effects.
+		for _, offset := range []time.Duration{-301 * time.Second, 301 * time.Second} {
+			hdrName, hdrVal := signAt(fixedNow.Add(offset))
+			req := httptest.NewRequest(http.MethodPost, "/in/stripe-strict-tol", bytes.NewReader(rawBody))
+			req.Header.Set(hdrName, hdrVal)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("offset %v: got %d, want 401 (%s)", offset, rec.Code, rec.Body.String())
+			}
+		}
+		if len(store.events) != 0 || fwdCalls.Load() != 0 || len(pub.events) != 0 {
+			t.Fatalf("expected 0 DB/forward/SSE on stale/future 401s, got db=%d fwd=%d sse=%d",
+				len(store.events), fwdCalls.Load(), len(pub.events))
+		}
+
+		// Within tolerance (now - 299s) succeeds with 200 and hmac_verified=true.
+		hdrName, hdrVal := signAt(fixedNow.Add(-299 * time.Second))
+		reqOk := httptest.NewRequest(http.MethodPost, "/in/stripe-strict-tol", bytes.NewReader(rawBody))
+		reqOk.Header.Set(hdrName, hdrVal)
+		recOk := httptest.NewRecorder()
+		router.ServeHTTP(recOk, reqOk)
+
+		if recOk.Code != http.StatusOK {
+			t.Fatalf("within tolerance: got %d, want 200 (%s)", recOk.Code, recOk.Body.String())
+		}
+		if len(store.events) != 1 || store.events[0].HMACVerified == nil || !*store.events[0].HMACVerified {
+			t.Fatalf("expected hmac_verified=true within tolerance")
+		}
+	})
+
+	t.Run("zero_tolerance_disables_age_check_on_ingress", func(t *testing.T) {
+		ep := &db.Endpoint{
+			ID:                  "ep-stripe-zero",
+			UserID:              &userID,
+			Slug:                "stripe-zero-tol",
+			OfflineStatusCode:   202,
+			HMACProvider:        htmac.ProviderStripe,
+			EncryptedHMACSecret: encSecret,
+			HMACEnforce:         true,
+		}
+		store := newMemoryStore(ep)
+		h := NewHandler(store, newMemoryLimiter(), &memoryPublisher{}, 2<<20, 7).
+			WithCipher(cipher).
+			WithClock(func() time.Time { return fixedNow }).
+			WithStripeTimestampTolerance(0)
+		router := setupRouter(h, "")
+
+		hdrName, hdrVal := signAt(time.Unix(1600000000, 0).UTC())
+		req := httptest.NewRequest(http.MethodPost, "/in/stripe-zero-tol", bytes.NewReader(rawBody))
+		req.Header.Set(hdrName, hdrVal)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("zero tolerance: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		if len(store.events) != 1 || store.events[0].HMACVerified == nil || !*store.events[0].HMACVerified {
+			t.Fatalf("expected hmac_verified=true when tolerance=0")
+		}
+	})
+}

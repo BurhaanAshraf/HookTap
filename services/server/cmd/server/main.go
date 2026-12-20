@@ -104,7 +104,8 @@ func main() {
 		WithOfflineBuffer(bufferStore).
 		WithCipher(cipher).
 		WithIngressHostGuard(cfg.IngressPublicDomain, cfg.WildcardIngressDomain).
-		WithIngressLimits(cfg.IngressRateLimitPerEndpointPerMin, cfg.IngressRateLimitPerIPPerMin, cfg.MaxEventsPerEndpointPerDay)
+		WithIngressLimits(cfg.IngressRateLimitPerEndpointPerMin, cfg.IngressRateLimitPerIPPerMin, cfg.MaxEventsPerEndpointPerDay).
+		WithStripeTimestampTolerance(time.Duration(cfg.StripeTimestampToleranceSec) * time.Second)
 	healthHandler := handler.NewHealthHandler(pool, rdb)
 	sandboxHandler := handler.NewSandboxHandler(repo, rateLimiter, cfg.IngressBaseURL)
 	endpointsHandler := handler.NewEndpointsHandler(repo, cipher, cfg.IngressBaseURL).
