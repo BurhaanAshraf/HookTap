@@ -27,7 +27,7 @@ const (
 
 	defaultDeviceStartLimitPerHr      = 20
 	defaultDevicePollLimitPerMin      = 60
-	defaultDevicePollMinInterval      = 4 * time.Second
+	defaultDevicePollMinInterval      = 3 * time.Second
 	defaultDeviceApproveLimitPerMin   = 10
 	defaultDeviceApproveMaxFailures   = 5
 	defaultDeviceApproveLockoutWindow = 300 * time.Second

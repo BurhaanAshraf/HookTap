@@ -203,17 +203,14 @@ func (h *Handler) Handle(c *gin.Context) {
 // WildcardSubdomainMiddleware routes requests addressed to <slug>.<wildcardDomain>
 // directly to the ingress handler when WILDCARD_INGRESS_DOMAIN is configured.
 func WildcardSubdomainMiddleware(wildcardDomain string, h *Handler) gin.HandlerFunc {
-	domain := strings.ToLower(strings.TrimSpace(wildcardDomain))
+	domain := normalizeHostConfig(wildcardDomain)
 	if domain == "" {
 		return func(c *gin.Context) { c.Next() }
 	}
 	suffix := "." + domain
 
 	return func(c *gin.Context) {
-		host := strings.ToLower(c.Request.Host)
-		if stripped, _, err := net.SplitHostPort(host); err == nil {
-			host = stripped
-		}
+		host := normalizeRequestHost(c.Request.Host)
 		if strings.HasSuffix(host, suffix) {
 			slug := strings.TrimSuffix(host, suffix)
 			if slug != "" && !strings.Contains(slug, ".") {
@@ -633,7 +630,7 @@ func normalizeRequestHost(rawHost string) string {
 	}
 	host = strings.TrimPrefix(host, "[")
 	host = strings.TrimSuffix(host, "]")
-	return host
+	return strings.TrimRight(host, ".")
 }
 
 func normalizeHostConfig(raw string) string {

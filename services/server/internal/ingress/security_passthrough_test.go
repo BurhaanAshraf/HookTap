@@ -379,8 +379,10 @@ func TestIngressHostGuard(t *testing.T) {
 		deniedHosts := []string{
 			"hooktap.example.com",
 			"hooktap.example.com:443",
+			"hooktap.example.com.",
 			"evil.in.hooktap.example.com",
 			"in.hooktap.example.com.evil.com",
+			".",
 			"",
 		}
 		for _, host := range deniedHosts {
@@ -402,6 +404,9 @@ func TestIngressHostGuard(t *testing.T) {
 			"IN.HOOKTAP.EXAMPLE.COM",
 			"in.hooktap.example.com:443",
 			"IN.HookTap.Example.COM:8080",
+			"in.hooktap.example.com.",
+			"in.hooktap.example.com.:443",
+			"IN.HOOKTAP.EXAMPLE.COM.:443",
 		}
 		for _, host := range allowedHosts {
 			req := httptest.NewRequest(http.MethodPost, "/in/host-test", bytes.NewReader([]byte(`{}`)))
@@ -420,13 +425,19 @@ func TestIngressHostGuard(t *testing.T) {
 			WithIngressHostGuard("in.hooktap.example.com", "hooks.example.com")
 		router := setupRouter(h, "hooks.example.com")
 
-		// Single-label wildcard subdomain allowed
-		req := httptest.NewRequest(http.MethodPost, "http://host-test.hooks.example.com/cb", bytes.NewReader([]byte(`{}`)))
-		req.Host = "host-test.hooks.example.com:443"
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for wildcard host, got %d (%s)", rec.Code, rec.Body.String())
+		// Single-label wildcard subdomain allowed (with port and/or FQDN trailing dot)
+		for _, wcHost := range []string{
+			"host-test.hooks.example.com:443",
+			"host-test.hooks.example.com.",
+			"host-test.hooks.example.com.:443",
+		} {
+			req := httptest.NewRequest(http.MethodPost, "http://host-test.hooks.example.com/cb", bytes.NewReader([]byte(`{}`)))
+			req.Host = wcHost
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("wildcard host %q: expected 200, got %d (%s)", wcHost, rec.Code, rec.Body.String())
+			}
 		}
 
 		// Multi-label subdomain on /in/* rejected

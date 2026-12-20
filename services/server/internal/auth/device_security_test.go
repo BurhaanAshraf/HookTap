@@ -166,7 +166,6 @@ func TestDevicePollRateLimitsSlowDownAndFailClosed(t *testing.T) {
 	lim := newFakeClockRateLimiter(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
 	r, _ := newDeviceSecurityServer(t, auth.Options{
 		DevicePollRateLimitPerMin: 5,
-		DevicePollMinInterval:     4 * time.Second,
 	}, lim)
 	cookieA := devLoginCookie(t, r, 6001, "alice")
 
@@ -197,14 +196,14 @@ func TestDevicePollRateLimitsSlowDownAndFailClosed(t *testing.T) {
 		t.Fatalf("1st poll: got %d %s, want 400 authorization_pending", rec1.Code, rec1.Body.String())
 	}
 
-	// Immediate 2nd poll within 4s -> RFC 8628 400 slow_down.
-	lim.Advance(1 * time.Second)
+	// Rapid 2nd poll within default 3s cadence window -> RFC 8628 400 slow_down.
+	lim.Advance(2 * time.Second)
 	rec2 := doPoll("198.51.100.30:1000")
 	if rec2.Code != http.StatusBadRequest || !strings.Contains(rec2.Body.String(), "slow_down") {
 		t.Fatalf("rapid 2nd poll: got %d %s, want 400 slow_down", rec2.Code, rec2.Body.String())
 	}
 
-	// Approve the code, advance past 4s cadence window, and poll -> 200 with token.
+	// Approve the code, advance past default 3s cadence window (t=3s), and poll -> 200 with token.
 	appBody, _ := json.Marshal(map[string]string{"user_code": started.UserCode})
 	appReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/device/approve", bytes.NewReader(appBody))
 	appReq.Header.Set("Content-Type", "application/json")
@@ -215,7 +214,7 @@ func TestDevicePollRateLimitsSlowDownAndFailClosed(t *testing.T) {
 		t.Fatalf("approve: got %d %s", appRec.Code, appRec.Body.String())
 	}
 
-	lim.Advance(4 * time.Second)
+	lim.Advance(1 * time.Second)
 	rec3 := doPoll("198.51.100.30:1000")
 	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "ht_live_") {
 		t.Fatalf("poll after cadence window: got %d %s, want 200 + token", rec3.Code, rec3.Body.String())
@@ -363,7 +362,7 @@ func TestDeviceDenyFlowAndAccessDeniedPoll(t *testing.T) {
 	t.Cleanup(ratelimit.ResetErrorLogThrottle)
 	lim := newFakeClockRateLimiter(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
 	r, _ := newDeviceSecurityServer(t, auth.Options{
-		DevicePollMinInterval: 4 * time.Second,
+		DevicePollMinInterval: 3 * time.Second,
 	}, lim)
 	cookieA := devLoginCookie(t, r, 8001, "alice")
 

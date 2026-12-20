@@ -31,7 +31,7 @@
 | `rl:jobs:{endpoint_id}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Fail-closed (`503` on error) rate-limit Chunk 6 job submissions (`30 req/min/endpoint`). |
 | `rl:device:start:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1h` (`3600s`) | Fail-closed rate-limit `POST /api/v1/auth/device/start` (`20/hr/IP` default). |
 | `rl:device:poll:ip:{ip}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Fail-closed per-IP cap on `POST /api/v1/auth/device/poll` (`60/min/IP` default). |
-| `rl:device:poll:code:{sha256_hex}` | Counter (Lua `INCR`+`EXPIRE`) | `4s` | Fail-closed per-code cadence enforcing `interval_sec: 5` (returns RFC 8628 `400 slow_down`). |
+| `rl:device:poll:code:{sha256_hex}` | Counter (Lua `INCR`+`EXPIRE`) | `3s` | Fail-closed per-code cadence enforcing `interval_sec: 5` (returns RFC 8628 `400 slow_down`). |
 | `rl:device:approve:{user_id}` | Counter (Lua `INCR`+`EXPIRE`) | `1m` (`60s`) | Fail-closed per-user cap on `/device/approve` and `/device/deny` (`10/min` default). |
 | `rl:device:approve:fail:{user_id}` | Counter (Lua `GET`/`TTL`+`INCR`) | `300s` default | Fail-closed invalid-code lockout (`>= 5` failures blocks even valid codes with `429` via `PeekableLimiter.Check`). |
 | `sse:endpoint:{endpoint_id}` | Pub/Sub Channel | N/A | Live `EventSummary` JSON frames fanned out to `GET /api/v1/endpoints/:id/stream` (canonical `ep.ID`). |

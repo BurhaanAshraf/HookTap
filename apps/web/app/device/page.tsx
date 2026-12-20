@@ -59,7 +59,7 @@ function DeviceApprovalInner() {
             </a>
           </div>
         ) : (
-          <DeviceApprovalCard user={user} initialCode={initialCode} />
+          <DeviceApprovalCard key={initialCode} user={user} initialCode={initialCode} />
         )}
       </div>
 
