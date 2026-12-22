@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	defaultSchedulerHTTPTimeout = 10 * time.Second
-	defaultSchedulerMaxAttempts = 3
-	defaultSchedulerBaseBackoff = 200 * time.Millisecond
+	defaultSchedulerHTTPTimeout    = 10 * time.Second
+	defaultSchedulerMaxAttempts    = 3
+	defaultSchedulerBaseBackoff    = 200 * time.Millisecond
+	defaultSchedulerJobMaxAttempts = 4
 )
 
 // SchedulerOptions configures the external Distributed Job Scheduler REST client.
@@ -32,14 +33,12 @@ type SchedulerOptions struct {
 }
 
 type schedulerSubmitPayload struct {
-	JobID          string          `json:"job_id"`
 	Type           JobType         `json:"type"`
-	IdempotencyKey string          `json:"idempotency_key"`
-	RunAt          time.Time       `json:"run_at"`
-	CallbackURL    string          `json:"callback_url"`
-	Method         string          `json:"method"`
 	Payload        json.RawMessage `json:"payload"`
-	MaxRetries     int             `json:"max_retries"`
+	RunAt          time.Time       `json:"run_at"`
+	MaxAttempts    int             `json:"max_attempts"`
+	IdempotencyKey string          `json:"idempotency_key"`
+	CallbackURL    string          `json:"callback_url"`
 }
 
 type schedulerSubmitResponse struct {
@@ -122,14 +121,12 @@ func (d *SchedulerDispatcher) Dispatch(ctx context.Context, req JobRequest) (*Di
 	}
 
 	body := schedulerSubmitPayload{
-		JobID:          env.JobID,
 		Type:           env.Type,
-		IdempotencyKey: env.IdempotencyKey,
-		RunAt:          env.RunAt,
-		CallbackURL:    fmt.Sprintf("%s/internal/jobs/%s", d.serverPublicURL, env.Type),
-		Method:         http.MethodPost,
 		Payload:        env.Payload,
-		MaxRetries:     3,
+		RunAt:          env.RunAt,
+		MaxAttempts:    defaultSchedulerJobMaxAttempts,
+		IdempotencyKey: env.IdempotencyKey,
+		CallbackURL:    fmt.Sprintf("%s/internal/jobs/%s", d.serverPublicURL, env.Type),
 	}
 	rawBody, err := json.Marshal(body)
 	if err != nil {
