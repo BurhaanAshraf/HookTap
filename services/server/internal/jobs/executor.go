@@ -125,21 +125,23 @@ type RetentionSummary struct {
 // Executor executes scheduled/bulk replays, burst tests, and retention sweeps identically
 // whether triggered by /internal/jobs/* webhooks or the local Redis Worker.
 type Executor struct {
-	events    EventStore
-	retention RetentionStore
-	forwarder TunnelForwarder
-	state     StateStore
-	now       func() time.Time
+	events                 EventStore
+	retention              RetentionStore
+	forwarder              TunnelForwarder
+	state                  StateStore
+	now                    func() time.Time
+	burstHeartbeatInterval time.Duration
 }
 
 // NewExecutor creates a job Executor.
 func NewExecutor(events EventStore, retention RetentionStore, forwarder TunnelForwarder, state StateStore) *Executor {
 	return &Executor{
-		events:    events,
-		retention: retention,
-		forwarder: forwarder,
-		state:     state,
-		now:       time.Now,
+		events:                 events,
+		retention:              retention,
+		forwarder:              forwarder,
+		state:                  state,
+		now:                    time.Now,
+		burstHeartbeatInterval: BurstLockTTL / 3,
 	}
 }
 
@@ -147,6 +149,14 @@ func NewExecutor(events EventStore, retention RetentionStore, forwarder TunnelFo
 func (e *Executor) WithClock(fn func() time.Time) *Executor {
 	if fn != nil {
 		e.now = fn
+	}
+	return e
+}
+
+// WithBurstHeartbeatInterval overrides how frequently ExecuteBurst refreshes lock:burst:{epID}.
+func (e *Executor) WithBurstHeartbeatInterval(d time.Duration) *Executor {
+	if d > 0 {
+		e.burstHeartbeatInterval = d
 	}
 	return e
 }
@@ -172,7 +182,7 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 
 	triggerType := TriggerScheduledReplay
 
-	e.markJobRunning(ctx, jobID, payload.UserID, payload.EndpointID, firstEventID(ids), "replay")
+	prevStatus := e.markJobRunning(ctx, jobID, payload.UserID, payload.EndpointID, firstEventID(ids), "replay")
 
 	summary := &ReplayJobSummary{
 		JobID:       jobID,
@@ -183,6 +193,8 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 	var (
 		mu           sync.Mutex
 		disconnected atomic.Bool
+		canceled     atomic.Bool
+		processed    atomic.Int32
 		wg           sync.WaitGroup
 	)
 
@@ -201,36 +213,59 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 		go func() {
 			defer wg.Done()
 			for eventID := range workCh {
+				if ctx.Err() != nil {
+					canceled.Store(true)
+					return
+				}
+
 				if e.state != nil {
 					claimed, claimErr := e.state.ClaimReplayEvent(ctx, jobID, eventID, ReplayIdemTTL)
+					if claimErr != nil && ctx.Err() != nil {
+						canceled.Store(true)
+						return
+					}
 					if claimErr == nil && !claimed {
 						mu.Lock()
 						summary.SkippedDuplicate++
 						mu.Unlock()
+						processed.Add(1)
 						continue
 					}
 				}
 
-				if disconnected.Load() || ctx.Err() != nil {
+				if ctx.Err() != nil {
+					// Context canceled after claim before execution; do not poison idem key as "done".
+					canceled.Store(true)
+					return
+				}
+
+				if disconnected.Load() {
 					mu.Lock()
 					summary.SkippedOffline++
 					mu.Unlock()
+					processed.Add(1)
 					e.completeReplayIdem(ctx, jobID, eventID)
 					continue
 				}
 
 				ev, ep, err := e.events.GetEventByID(ctx, eventID)
 				if err != nil {
+					if ctx.Err() != nil {
+						canceled.Store(true)
+						return
+					}
 					if errors.Is(err, db.ErrNotFound) {
 						mu.Lock()
 						summary.SkippedNotFound++
 						mu.Unlock()
+						processed.Add(1)
 						e.completeReplayIdem(ctx, jobID, eventID)
 						continue
 					}
 					mu.Lock()
 					summary.NetworkError++
 					mu.Unlock()
+					processed.Add(1)
 					e.completeReplayIdem(ctx, jobID, eventID)
 					continue
 				}
@@ -239,6 +274,7 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 					mu.Lock()
 					summary.SkippedNotFound++
 					mu.Unlock()
+					processed.Add(1)
 					e.completeReplayIdem(ctx, jobID, eventID)
 					continue
 				}
@@ -262,6 +298,11 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 					res, fwdErr = e.forwarder.Forward(ctx, ev.EndpointID, reqFrame)
 				}
 
+				fwdCanceled := fwdErr != nil && ctx.Err() != nil && !errors.Is(fwdErr, tunnel.ErrTunnelOffline)
+				if fwdCanceled {
+					canceled.Store(true)
+				}
+
 				mu.Lock()
 				summary.Dispatched++
 				if fwdErr != nil {
@@ -270,6 +311,7 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 						disconnected.Store(true)
 						summary.TunnelOffline++
 						mu.Unlock()
+						processed.Add(1)
 						// Hub.Forward intentionally skips inserting an attempt on pre-dispatch tc==nil.
 						// For async scheduled/bulk replays, record a tunnel_offline attempt so the user
 						// sees the missed execution in the Attempts & Diff timeline.
@@ -290,6 +332,9 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 				}
 				mu.Unlock()
 
+				if !fwdCanceled {
+					processed.Add(1)
+				}
 				e.completeReplayIdem(ctx, jobID, eventID)
 			}
 		}()
@@ -297,6 +342,22 @@ func (e *Executor) ExecuteReplay(ctx context.Context, payload ReplayJobPayload) 
 
 	wg.Wait()
 	summary.TotalDurationMS = elapsedMS(start, e.now().UTC())
+
+	if canceled.Load() || (ctx.Err() != nil && int(processed.Load()) < len(ids)) {
+		if prevStatus != StatusCompleted && !e.isJobRecordCompleted(ctx, jobID) {
+			errMsg := "replay interrupted before completion"
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				errMsg = ctxErr.Error()
+			}
+			e.saveFinalJobSummary(ctx, jobID, payload.UserID, payload.EndpointID, firstEventID(ids), "replay", StatusFailed, summary, errMsg)
+		}
+		return summary, ctx.Err()
+	}
+
+	// Do not overwrite an already-completed (or still-running original) job summary on duplicate retry.
+	if summary.SkippedDuplicate == len(ids) && (prevStatus == StatusCompleted || prevStatus == StatusRunning || e.isJobRecordCompleted(ctx, jobID)) {
+		return summary, nil
+	}
 
 	e.saveFinalJobSummary(ctx, jobID, payload.UserID, payload.EndpointID, firstEventID(ids), "replay", StatusCompleted, summary, "")
 	return summary, nil
@@ -324,9 +385,23 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		jobID = generateJobID()
 	}
 
+	releasePreAcquiredLock := func(epID string) {
+		if e.state == nil || epID == "" {
+			return
+		}
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = e.state.ReleaseBurstLock(relCtx, epID, jobID)
+	}
+
 	// Idempotency guard for duplicate scheduler webhook callbacks.
 	if e.state != nil {
 		claim, err := e.state.ClaimBurstJob(ctx, jobID, BurstIdemTTL)
+		if err != nil && ctx.Err() != nil {
+			releasePreAcquiredLock(payload.EndpointID)
+			e.saveFinalJobSummary(ctx, jobID, payload.UserID, payload.EndpointID, eventID, "burst", StatusFailed, nil, err.Error())
+			return nil, err
+		}
 		if err == nil {
 			switch claim {
 			case ClaimRunning:
@@ -353,19 +428,15 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		}
 	}
 
-	releasePreAcquiredLock := func(epID string) {
-		if e.state == nil || epID == "" {
-			return
-		}
-		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		_ = e.state.ReleaseBurstLock(relCtx, epID, jobID)
-	}
-
 	ev, ep, err := e.events.GetEventByID(ctx, eventID)
 	if err != nil {
 		releasePreAcquiredLock(payload.EndpointID)
-		e.finishBurstFailure(ctx, jobID, payload.UserID, payload.EndpointID, eventID, err.Error())
+		if ctx.Err() != nil {
+			e.releaseBurstClaimSafe(ctx, jobID)
+			e.saveFinalJobSummary(ctx, jobID, payload.UserID, payload.EndpointID, eventID, "burst", StatusFailed, nil, err.Error())
+		} else {
+			e.finishBurstFailure(ctx, jobID, payload.UserID, payload.EndpointID, eventID, err.Error())
+		}
 		return nil, err
 	}
 	if ep.IsSandbox {
@@ -380,10 +451,12 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		return nil, db.ErrNotFound
 	}
 
-	// Acquire (or re-enter pre-acquired) per-endpoint burst lock; always release with WithoutCancel + 2s.
+	// Acquire (or re-enter pre-acquired) per-endpoint burst lock; heartbeat every BurstLockTTL/3
+	// and stop+join heartbeat goroutine BEFORE releasing the lock with WithoutCancel + 2s.
 	if e.state != nil {
 		acquired, lockErr := e.state.AcquireBurstLock(ctx, ep.ID, jobID, BurstLockTTL)
 		if lockErr != nil {
+			releasePreAcquiredLock(ep.ID)
 			e.releaseBurstClaimSafe(ctx, jobID)
 			e.saveFinalJobSummary(ctx, jobID, payload.UserID, ep.ID, eventID, "burst", StatusFailed, nil, "failed to acquire burst lock")
 			return nil, lockErr
@@ -399,14 +472,40 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 				LockConflict: true,
 			}, ErrBurstAlreadyRunning
 		}
+
+		hbCtx, stopHeartbeat := context.WithCancel(ctx)
+		var hbWg sync.WaitGroup
+		hbInterval := e.burstHeartbeatInterval
+		if hbInterval <= 0 {
+			hbInterval = BurstLockTTL / 3
+		}
+		hbWg.Add(1)
+		go func() {
+			defer hbWg.Done()
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					refreshCtx, refreshCancel := context.WithTimeout(hbCtx, 2*time.Second)
+					_, _ = e.state.AcquireBurstLock(refreshCtx, ep.ID, jobID, BurstLockTTL)
+					refreshCancel()
+				}
+			}
+		}()
+
 		defer func() {
+			stopHeartbeat()
+			hbWg.Wait()
 			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
 			_ = e.state.ReleaseBurstLock(relCtx, ep.ID, jobID)
 		}()
 	}
 
-	e.markJobRunning(ctx, jobID, payload.UserID, ep.ID, ev.ID, "burst")
+	_ = e.markJobRunning(ctx, jobID, payload.UserID, ep.ID, ev.ID, "burst")
 
 	concurrency := payload.Concurrency
 	if concurrency > payload.Count {
@@ -429,6 +528,7 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		mu           sync.Mutex
 		latencies    []int
 		disconnected atomic.Bool
+		canceled     atomic.Bool
 		wg           sync.WaitGroup
 	)
 
@@ -443,7 +543,11 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 		go func() {
 			defer wg.Done()
 			for range workCh {
-				if disconnected.Load() || ctx.Err() != nil {
+				if ctx.Err() != nil {
+					canceled.Store(true)
+					return
+				}
+				if disconnected.Load() {
 					mu.Lock()
 					summary.SkippedOffline++
 					mu.Unlock()
@@ -472,6 +576,10 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 				durMS := elapsedMS(copyStart, e.now().UTC())
 				if res != nil && res.DurationMS > 0 {
 					durMS = res.DurationMS
+				}
+
+				if fwdErr != nil && ctx.Err() != nil && !errors.Is(fwdErr, tunnel.ErrTunnelOffline) {
+					canceled.Store(true)
 				}
 
 				mu.Lock()
@@ -507,6 +615,20 @@ func (e *Executor) ExecuteBurst(ctx context.Context, payload BurstJobPayload) (*
 	summary.TotalDurationMS = elapsedMS(start, e.now().UTC())
 	populateLatencyStats(summary, latencies)
 
+	if canceled.Load() || (ctx.Err() != nil && summary.Dispatched+summary.SkippedOffline < payload.Count) {
+		errMsg := "burst interrupted before completion"
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			errMsg = ctxErr.Error()
+		}
+		e.saveFinalJobSummary(ctx, jobID, payload.UserID, ep.ID, ev.ID, "burst", StatusFailed, summary, errMsg)
+		e.releaseBurstClaimSafe(ctx, jobID)
+		return &BurstExecutionResult{
+			JobID:   jobID,
+			Status:  StatusFailed,
+			Summary: summary,
+		}, ctx.Err()
+	}
+
 	e.saveFinalJobSummary(ctx, jobID, payload.UserID, ep.ID, ev.ID, "burst", StatusCompleted, summary, "")
 	if e.state != nil {
 		doneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -541,15 +663,16 @@ func (e *Executor) ExecuteRetention(ctx context.Context) (*RetentionSummary, err
 	}, nil
 }
 
-func (e *Executor) markJobRunning(ctx context.Context, jobID, userID, endpointID, eventID, jobType string) {
+func (e *Executor) markJobRunning(ctx context.Context, jobID, userID, endpointID, eventID, jobType string) string {
 	if e.state == nil || jobID == "" {
-		return
+		return ""
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 
 	now := e.now().UTC()
 	rec, err := e.state.GetJobRecord(saveCtx, jobID)
+	prevStatus := ""
 	if err != nil || rec == nil {
 		rec = &JobRecord{
 			JobID:       jobID,
@@ -559,11 +682,30 @@ func (e *Executor) markJobRunning(ctx context.Context, jobID, userID, endpointID
 			Type:        jobType,
 			ScheduledAt: now,
 		}
+	} else {
+		prevStatus = rec.Status
+		if prevStatus == StatusCompleted || prevStatus == StatusRunning {
+			// Never regress an already-completed or already-running record on duplicate retry.
+			return prevStatus
+		}
 	}
 	rec.Status = StatusRunning
 	rec.StartedAt = &now
+	rec.CompletedAt = nil
+	rec.Error = ""
 	// Refresh TTL to 1h on transition to running.
 	_ = e.state.SaveJobRecord(saveCtx, rec, DefaultJobResultTTL)
+	return prevStatus
+}
+
+func (e *Executor) isJobRecordCompleted(ctx context.Context, jobID string) bool {
+	if e.state == nil || jobID == "" {
+		return false
+	}
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	rec, err := e.state.GetJobRecord(readCtx, jobID)
+	return err == nil && rec != nil && rec.Status == StatusCompleted
 }
 
 func (e *Executor) saveFinalJobSummary(

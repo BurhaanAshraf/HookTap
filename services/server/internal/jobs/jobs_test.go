@@ -134,14 +134,57 @@ func (f *fakeForwarder) Forward(ctx context.Context, endpointID string, reqFrame
 	return nil, tunnel.ErrTunnelOffline
 }
 
-func setupInternalRouter(secret string, nowFn func() time.Time, exec *Executor) *gin.Engine {
+func setupInternalRouterWithHandler(secret string, nowFn func() time.Time, h *Handler) *gin.Engine {
 	r := gin.New()
-	h := NewHandler(exec)
 	g := r.Group("/internal/jobs", VerifyWebhookMiddleware(secret, nowFn, DefaultMaxWebhookBodyBytes))
 	g.POST("/replay", h.Replay)
 	g.POST("/burst", h.Burst)
 	g.POST("/retention", h.Retention)
 	return r
+}
+
+func setupInternalRouter(secret string, nowFn func() time.Time, exec *Executor) *gin.Engine {
+	return setupInternalRouterWithHandler(secret, nowFn, NewHandler(exec))
+}
+
+func burstClaimValue(m *MemoryStateStore, jobID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.burstIdem[burstIdemKey(jobID)]
+}
+
+func replayClaimValue(m *MemoryStateStore, jobID, eventID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.replayIdem[replayIdemKey(jobID, eventID)]
+}
+
+func signAndPost(router *gin.Engine, path, secret string, body []byte, ctx context.Context) *httptest.ResponseRecorder {
+	ts, sig := SignWebhook(secret, time.Now().Unix(), body)
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	if ctx != nil {
+		req = req.WithContext(ctx)
+	}
+	req.Header.Set(HeaderSchedulerTimestamp, ts)
+	req.Header.Set(HeaderSchedulerSignature, sig)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func waitForJobStatus(t *testing.T, state *MemoryStateStore, jobID, wantStatus string, timeout time.Duration) *JobRecord {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		rec, err := state.GetJobRecord(context.Background(), jobID)
+		if err == nil && rec != nil && rec.Status == wantStatus {
+			return rec
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rec, err := state.GetJobRecord(context.Background(), jobID)
+	t.Fatalf("timed out waiting for job %s to reach status=%q (last rec=%+v err=%v)", jobID, wantStatus, rec, err)
+	return nil
 }
 
 func TestVerifyWebhookMiddlewareHMACAndSkew(t *testing.T) {
@@ -667,4 +710,632 @@ func TestWorkerGracefulShutdownNoGoroutineLeaks(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("goroutine leak after Worker.Shutdown: before=%d after=%d", before, runtime.NumGoroutine())
+}
+
+func TestHandlerFastBurstAndReplaySync200(t *testing.T) {
+	secret := "fast-sync-secret"
+	userID := "usr-fast"
+	epID := "ep-fast"
+
+	store := newFakeEventStore()
+	store.addEndpoint(&db.Endpoint{ID: epID, UserID: &userID, Slug: "fast-ep"})
+	for _, evID := range []string{"evt-fast-1", "evt-fast-2"} {
+		store.addEvent(&db.Event{
+			ID:         evID,
+			EndpointID: epID,
+			Method:     http.MethodPost,
+			Headers:    map[string][]string{"Content-Type": {"application/json"}},
+			RawBody:    []byte(`{"fast":true}`),
+			ExpiresAt:  time.Now().Add(time.Hour),
+		})
+	}
+
+	var forwards atomic.Int32
+	fwd := &fakeForwarder{
+		fn: func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			forwards.Add(1)
+			return &tunnel.ForwardResult{StatusCode: 200, DurationMS: 3, AttemptStatus: "success"}, nil
+		},
+	}
+	fwd.online.Store(true)
+
+	state := NewMemoryStateStore()
+	exec := NewExecutor(store, store, fwd, state)
+	h := NewHandler(exec).WithSyncWait(50 * time.Millisecond)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = h.Shutdown(shutCtx)
+	}()
+	router := setupInternalRouterWithHandler(secret, time.Now, h)
+
+	// 1. Fast burst (< syncWait) returns 200 OK synchronously with full summary.
+	burstBody := []byte(`{"job_id":"job_fast_burst","user_id":"usr-fast","endpoint_id":"ep-fast","event_id":"evt-fast-1","count":4,"concurrency":2}`)
+	recBurst := signAndPost(router, "/internal/jobs/burst", secret, burstBody, context.Background())
+	if recBurst.Code != http.StatusOK {
+		t.Fatalf("fast burst expected 200, got %d body=%s", recBurst.Code, recBurst.Body.String())
+	}
+	var burstResp struct {
+		JobID   string           `json:"job_id"`
+		Status  string           `json:"status"`
+		Summary *BurstJobSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(recBurst.Body.Bytes(), &burstResp); err != nil {
+		t.Fatalf("unmarshal fast burst response: %v", err)
+	}
+	if burstResp.JobID != "job_fast_burst" || burstResp.Status != StatusCompleted ||
+		burstResp.Summary == nil || burstResp.Summary.Dispatched != 4 || burstResp.Summary.Succeeded != 4 {
+		t.Fatalf("unexpected fast burst response: %+v summary=%+v", burstResp, burstResp.Summary)
+	}
+	if state.HasBurstLock(epID) {
+		t.Fatalf("expected burst lock released after fast burst")
+	}
+	if got := burstClaimValue(state, "job_fast_burst"); got != "done" {
+		t.Fatalf("expected idem:burst=done, got %q", got)
+	}
+
+	// 2. Fast replay (< syncWait) returns 200 OK synchronously with full summary.
+	replayBody := []byte(`{"job_id":"job_fast_replay","user_id":"usr-fast","endpoint_id":"ep-fast","event_ids":["evt-fast-1","evt-fast-2"]}`)
+	recReplay := signAndPost(router, "/internal/jobs/replay", secret, replayBody, context.Background())
+	if recReplay.Code != http.StatusOK {
+		t.Fatalf("fast replay expected 200, got %d body=%s", recReplay.Code, recReplay.Body.String())
+	}
+	var replayResp struct {
+		Status  string            `json:"status"`
+		Summary *ReplayJobSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(recReplay.Body.Bytes(), &replayResp); err != nil {
+		t.Fatalf("unmarshal fast replay response: %v", err)
+	}
+	if replayResp.Status != StatusCompleted || replayResp.Summary == nil ||
+		replayResp.Summary.Dispatched != 2 || replayResp.Summary.Succeeded != 2 {
+		t.Fatalf("unexpected fast replay response: %+v summary=%+v", replayResp, replayResp.Summary)
+	}
+
+	// 3. Normal tunnel-offline burst still completes with StatusCompleted and idem:burst="done".
+	fwd.fn = func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+		return nil, tunnel.ErrTunnelOffline
+	}
+	offBody := []byte(`{"job_id":"job_offline_burst","user_id":"usr-fast","endpoint_id":"ep-fast","event_id":"evt-fast-1","count":4,"concurrency":1}`)
+	recOff := signAndPost(router, "/internal/jobs/burst", secret, offBody, context.Background())
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("offline burst expected 200, got %d body=%s", recOff.Code, recOff.Body.String())
+	}
+	offRec, err := state.GetJobRecord(context.Background(), "job_offline_burst")
+	if err != nil || offRec.Status != StatusCompleted || offRec.CompletedAt == nil {
+		t.Fatalf("expected offline burst to save StatusCompleted, got rec=%+v err=%v", offRec, err)
+	}
+	if got := burstClaimValue(state, "job_offline_burst"); got != "done" {
+		t.Fatalf("expected offline burst idem:burst=done, got %q", got)
+	}
+}
+
+func TestHandlerSlowBurstAsync202ClientDisconnectAndRetryIdempotency(t *testing.T) {
+	secret := "slow-burst-secret"
+	userID := "usr-slow"
+	epID := "ep-slow"
+
+	newEnv := func(syncWait time.Duration) (*fakeEventStore, *MemoryStateStore, *Handler, *gin.Engine, *fakeForwarder) {
+		store := newFakeEventStore()
+		store.addEndpoint(&db.Endpoint{ID: epID, UserID: &userID, Slug: "slow-ep"})
+		store.addEvent(&db.Event{
+			ID:         "evt-slow-1",
+			EndpointID: epID,
+			Method:     http.MethodPost,
+			Headers:    map[string][]string{"Content-Type": {"application/json"}},
+			RawBody:    []byte(`{"slow":true}`),
+			ExpiresAt:  time.Now().Add(time.Hour),
+		})
+		fwd := &fakeForwarder{}
+		fwd.online.Store(true)
+		state := NewMemoryStateStore()
+		exec := NewExecutor(store, store, fwd, state)
+		h := NewHandler(exec).WithSyncWait(syncWait)
+		router := setupInternalRouterWithHandler(secret, time.Now, h)
+		return store, state, h, router, fwd
+	}
+
+	t.Run("slow_burst_202_and_retry_idempotency", func(t *testing.T) {
+		_, state, h, router, fwd := newEnv(50 * time.Millisecond)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = h.Shutdown(shutCtx)
+		}()
+
+		var (
+			forwards     atomic.Int32
+			firstStarted = make(chan struct{})
+			releaseGate  = make(chan struct{})
+			startOnce    sync.Once
+		)
+		fwd.fn = func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			startOnce.Do(func() { close(firstStarted) })
+			select {
+			case <-releaseGate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			forwards.Add(1)
+			return &tunnel.ForwardResult{StatusCode: 200, DurationMS: 15, AttemptStatus: "success"}, nil
+		}
+
+		// Pre-acquire burst lock just like POST /api/v1/events/:id/burst does.
+		if ok, err := state.AcquireBurstLock(context.Background(), epID, "job_slow_burst_1", BurstLockTTL); err != nil || !ok {
+			t.Fatalf("pre-acquire burst lock failed: ok=%v err=%v", ok, err)
+		}
+
+		payload := []byte(`{"job_id":"job_slow_burst_1","user_id":"usr-slow","endpoint_id":"ep-slow","event_id":"evt-slow-1","count":10,"concurrency":3}`)
+		rec := signAndPost(router, "/internal/jobs/burst", secret, payload, context.Background())
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("slow burst expected 202 Accepted, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		var accepted struct {
+			JobID  string `json:"job_id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err != nil {
+			t.Fatalf("unmarshal 202 body: %v", err)
+		}
+		if accepted.JobID != "job_slow_burst_1" || accepted.Status != StatusRunning {
+			t.Fatalf("unexpected 202 body: %+v", accepted)
+		}
+
+		select {
+		case <-firstStarted:
+		case <-time.After(time.Second):
+			t.Fatalf("background burst did not start")
+		}
+		if !state.HasBurstLock(epID) {
+			t.Fatalf("expected burst lock held while background burst is running")
+		}
+
+		// Re-deliver callback while in-flight -> 200 { status: "running", duplicate: true }.
+		recInFlight := signAndPost(router, "/internal/jobs/burst", secret, payload, context.Background())
+		if recInFlight.Code != http.StatusOK {
+			t.Fatalf("in-flight duplicate expected 200, got %d body=%s", recInFlight.Code, recInFlight.Body.String())
+		}
+		var inFlightResp struct {
+			JobID     string `json:"job_id"`
+			Status    string `json:"status"`
+			Duplicate bool   `json:"duplicate"`
+		}
+		if err := json.Unmarshal(recInFlight.Body.Bytes(), &inFlightResp); err != nil {
+			t.Fatalf("unmarshal in-flight duplicate response: %v", err)
+		}
+		if inFlightResp.JobID != "job_slow_burst_1" || inFlightResp.Status != StatusRunning || !inFlightResp.Duplicate {
+			t.Fatalf("expected in-flight duplicate running, got %+v", inFlightResp)
+		}
+
+		// Allow background burst to complete all 10 copies.
+		close(releaseGate)
+		jobRec := waitForJobStatus(t, state, "job_slow_burst_1", StatusCompleted, 2*time.Second)
+		if jobRec.CompletedAt == nil {
+			t.Fatalf("expected CompletedAt set on completed burst record")
+		}
+		var storedSummary BurstJobSummary
+		if err := json.Unmarshal(jobRec.Summary, &storedSummary); err != nil {
+			t.Fatalf("unmarshal stored burst summary: %v", err)
+		}
+		if storedSummary.Dispatched != 10 || storedSummary.Succeeded != 10 || storedSummary.SkippedOffline != 0 {
+			t.Fatalf("expected 10/10 copies completed in background, got %+v", storedSummary)
+		}
+		if forwards.Load() != 10 {
+			t.Fatalf("expected exactly 10 forwards, got %d", forwards.Load())
+		}
+		if got := burstClaimValue(state, "job_slow_burst_1"); got != "done" {
+			t.Fatalf("expected idem:burst=done after completion, got %q", got)
+		}
+
+		// Wait briefly for deferred ReleaseBurstLock to finish after SaveJobRecord/CompleteBurstJob.
+		lockDeadline := time.Now().Add(time.Second)
+		for state.HasBurstLock(epID) && time.Now().Before(lockDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if state.HasBurstLock(epID) {
+			t.Fatalf("expected burst lock released after background completion")
+		}
+
+		// Re-deliver callback after completion -> 200 { status: "completed", duplicate: true, summary } with zero extra forwards.
+		recAfter := signAndPost(router, "/internal/jobs/burst", secret, payload, context.Background())
+		if recAfter.Code != http.StatusOK {
+			t.Fatalf("post-completion duplicate expected 200, got %d body=%s", recAfter.Code, recAfter.Body.String())
+		}
+		var afterResp struct {
+			JobID     string           `json:"job_id"`
+			Status    string           `json:"status"`
+			Duplicate bool             `json:"duplicate"`
+			Summary   *BurstJobSummary `json:"summary"`
+		}
+		if err := json.Unmarshal(recAfter.Body.Bytes(), &afterResp); err != nil {
+			t.Fatalf("unmarshal post-completion duplicate response: %v", err)
+		}
+		if !afterResp.Duplicate || afterResp.Status != StatusCompleted || afterResp.Summary == nil ||
+			afterResp.Summary.Dispatched != 10 || afterResp.Summary.Succeeded != 10 {
+			t.Fatalf("unexpected post-completion duplicate response: %+v summary=%+v", afterResp, afterResp.Summary)
+		}
+		if forwards.Load() != 10 {
+			t.Fatalf("post-completion duplicate must not fire extra forwards; got %d", forwards.Load())
+		}
+	})
+
+	t.Run("simulated_client_disconnect_before_sync_wait", func(t *testing.T) {
+		_, state, h, router, fwd := newEnv(300 * time.Millisecond)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = h.Shutdown(shutCtx)
+		}()
+
+		var (
+			forwards     atomic.Int32
+			firstStarted = make(chan struct{})
+			releaseGate  = make(chan struct{})
+			startOnce    sync.Once
+		)
+		fwd.fn = func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			startOnce.Do(func() { close(firstStarted) })
+			select {
+			case <-releaseGate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			forwards.Add(1)
+			return &tunnel.ForwardResult{StatusCode: 200, DurationMS: 5, AttemptStatus: "success"}, nil
+		}
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		defer reqCancel()
+		payload := []byte(`{"job_id":"job_client_drop_1","user_id":"usr-slow","endpoint_id":"ep-slow","event_id":"evt-slow-1","count":6,"concurrency":2}`)
+
+		servedCh := make(chan time.Duration, 1)
+		go func() {
+			start := time.Now()
+			_ = signAndPost(router, "/internal/jobs/burst", secret, payload, reqCtx)
+			servedCh <- time.Since(start)
+		}()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(time.Second):
+			t.Fatalf("burst did not start")
+		}
+
+		// Simulate scheduler/client disconnecting before syncWait fires.
+		reqCancel()
+
+		select {
+		case elapsed := <-servedCh:
+			if elapsed >= 250*time.Millisecond {
+				t.Fatalf("handler blocked after client disconnect: elapsed=%v (syncWait=300ms)", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("handler did not return promptly after client disconnect")
+		}
+
+		// Release work AFTER client disconnected; detached background execution must complete 100%.
+		close(releaseGate)
+		jobRec := waitForJobStatus(t, state, "job_client_drop_1", StatusCompleted, 2*time.Second)
+		if forwards.Load() != 6 {
+			t.Fatalf("expected all 6 copies completed after client disconnect, got %d", forwards.Load())
+		}
+		var sum BurstJobSummary
+		if err := json.Unmarshal(jobRec.Summary, &sum); err != nil {
+			t.Fatalf("unmarshal summary: %v", err)
+		}
+		if sum.Dispatched != 6 || sum.Succeeded != 6 {
+			t.Fatalf("unexpected summary after client disconnect: %+v", sum)
+		}
+		if got := burstClaimValue(state, "job_client_drop_1"); got != "done" {
+			t.Fatalf("expected idem:burst=done after background finish, got %q", got)
+		}
+		lockDeadline := time.Now().Add(time.Second)
+		for state.HasBurstLock(epID) && time.Now().Before(lockDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if state.HasBurstLock(epID) {
+			t.Fatalf("expected burst lock released after client-disconnect background completion")
+		}
+	})
+
+	t.Run("empty_job_id_normalized_for_202", func(t *testing.T) {
+		_, state, h, router, fwd := newEnv(30 * time.Millisecond)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = h.Shutdown(shutCtx)
+		}()
+
+		releaseGate := make(chan struct{})
+		fwd.fn = func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			select {
+			case <-releaseGate:
+				return &tunnel.ForwardResult{StatusCode: 200, DurationMS: 4, AttemptStatus: "success"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		payload := []byte(`{"user_id":"usr-slow","endpoint_id":"ep-slow","event_id":"evt-slow-1","count":2,"concurrency":1}`)
+		rec := signAndPost(router, "/internal/jobs/burst", secret, payload, context.Background())
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		var accepted struct {
+			JobID  string `json:"job_id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err != nil {
+			t.Fatalf("unmarshal 202 response: %v", err)
+		}
+		if accepted.JobID == "" || accepted.Status != StatusRunning {
+			t.Fatalf("expected normalized non-empty job_id and status=running, got %+v", accepted)
+		}
+
+		close(releaseGate)
+		waitForJobStatus(t, state, accepted.JobID, StatusCompleted, 2*time.Second)
+	})
+
+	t.Run("bounded_job_timeout_cancels_stalled_burst_cleanly", func(t *testing.T) {
+		_, state, h, router, fwd := newEnv(30 * time.Millisecond)
+		h.WithJobTimeout(80 * time.Millisecond)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = h.Shutdown(shutCtx)
+		}()
+
+		fwd.fn = func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+
+		payload := []byte(`{"job_id":"job_timeout_1","user_id":"usr-slow","endpoint_id":"ep-slow","event_id":"evt-slow-1","count":4,"concurrency":2}`)
+		rec := signAndPost(router, "/internal/jobs/burst", secret, payload, context.Background())
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted before job timeout, got %d body=%s", rec.Code, rec.Body.String())
+		}
+
+		failedRec := waitForJobStatus(t, state, "job_timeout_1", StatusFailed, 2*time.Second)
+		if failedRec.CompletedAt == nil {
+			t.Fatalf("expected CompletedAt set after jobTimeout expiration")
+		}
+		if claim := burstClaimValue(state, "job_timeout_1"); claim != "" {
+			t.Fatalf("expected idem:burst released on jobTimeout, got %q", claim)
+		}
+		lockDeadline := time.Now().Add(time.Second)
+		for state.HasBurstLock(epID) && time.Now().Before(lockDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if state.HasBurstLock(epID) {
+			t.Fatalf("expected burst lock released after jobTimeout")
+		}
+	})
+}
+
+func TestHandlerSlowBulkReplayAsync202AndRetryPreservesSummary(t *testing.T) {
+	secret := "slow-replay-secret"
+	userID := "usr-bulk"
+	epID := "ep-bulk"
+
+	store := newFakeEventStore()
+	store.addEndpoint(&db.Endpoint{ID: epID, UserID: &userID, Slug: "bulk-ep"})
+	eventIDs := make([]string, 0, 8)
+	for i := 1; i <= 8; i++ {
+		evID := "evt-bulk-" + string(rune('0'+i))
+		eventIDs = append(eventIDs, evID)
+		store.addEvent(&db.Event{
+			ID:         evID,
+			EndpointID: epID,
+			Method:     http.MethodPost,
+			Headers:    map[string][]string{"Content-Type": {"application/json"}},
+			RawBody:    []byte(`{"bulk":true}`),
+			ExpiresAt:  time.Now().Add(time.Hour),
+		})
+	}
+
+	var (
+		forwards     atomic.Int32
+		firstStarted = make(chan struct{})
+		releaseGate  = make(chan struct{})
+		startOnce    sync.Once
+	)
+	fwd := &fakeForwarder{
+		fn: func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			startOnce.Do(func() { close(firstStarted) })
+			select {
+			case <-releaseGate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			forwards.Add(1)
+			return &tunnel.ForwardResult{StatusCode: 200, DurationMS: 6, AttemptStatus: "success"}, nil
+		},
+	}
+	fwd.online.Store(true)
+
+	state := NewMemoryStateStore()
+	exec := NewExecutor(store, store, fwd, state)
+	h := NewHandler(exec).WithSyncWait(50 * time.Millisecond)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = h.Shutdown(shutCtx)
+	}()
+	router := setupInternalRouterWithHandler(secret, time.Now, h)
+
+	payloadBytes, _ := json.Marshal(ReplayJobPayload{
+		JobID:      "job_slow_replay_1",
+		UserID:     userID,
+		EndpointID: epID,
+		EventIDs:   eventIDs,
+	})
+
+	rec := signAndPost(router, "/internal/jobs/replay", secret, payloadBytes, context.Background())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("slow bulk replay expected 202 Accepted, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var accepted struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err != nil {
+		t.Fatalf("unmarshal 202 replay response: %v", err)
+	}
+	if accepted.JobID != "job_slow_replay_1" || accepted.Status != StatusRunning {
+		t.Fatalf("unexpected 202 replay response: %+v", accepted)
+	}
+
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatalf("background replay did not start")
+	}
+
+	close(releaseGate)
+	completedRec := waitForJobStatus(t, state, "job_slow_replay_1", StatusCompleted, 2*time.Second)
+	if forwards.Load() != 8 {
+		t.Fatalf("expected 8 replay forwards, got %d", forwards.Load())
+	}
+	var initialSummary ReplayJobSummary
+	if err := json.Unmarshal(completedRec.Summary, &initialSummary); err != nil {
+		t.Fatalf("unmarshal initial replay summary: %v", err)
+	}
+	if initialSummary.Requested != 8 || initialSummary.Dispatched != 8 || initialSummary.Succeeded != 8 || initialSummary.SkippedDuplicate != 0 {
+		t.Fatalf("unexpected initial completed replay summary: %+v", initialSummary)
+	}
+
+	// Retry callback skips all 8 events cleanly and MUST NOT overwrite completed job:result summary.
+	recRetry := signAndPost(router, "/internal/jobs/replay", secret, payloadBytes, context.Background())
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("replay retry expected 200, got %d body=%s", recRetry.Code, recRetry.Body.String())
+	}
+	var retryResp struct {
+		Status  string           `json:"status"`
+		Summary ReplayJobSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(recRetry.Body.Bytes(), &retryResp); err != nil {
+		t.Fatalf("unmarshal replay retry response: %v", err)
+	}
+	if retryResp.Summary.SkippedDuplicate != 8 || retryResp.Summary.Dispatched != 0 {
+		t.Fatalf("expected 8 skipped duplicates on retry, got %+v", retryResp.Summary)
+	}
+	if forwards.Load() != 8 {
+		t.Fatalf("retry must not fire extra forwards; got %d", forwards.Load())
+	}
+
+	recAfterRetry, err := state.GetJobRecord(context.Background(), "job_slow_replay_1")
+	if err != nil || recAfterRetry.Status != StatusCompleted {
+		t.Fatalf("expected completed job record preserved after retry, got rec=%+v err=%v", recAfterRetry, err)
+	}
+	var preservedSummary ReplayJobSummary
+	if err := json.Unmarshal(recAfterRetry.Summary, &preservedSummary); err != nil {
+		t.Fatalf("unmarshal preserved replay summary: %v", err)
+	}
+	if preservedSummary.Dispatched != 8 || preservedSummary.Succeeded != 8 || preservedSummary.SkippedDuplicate != 0 {
+		t.Fatalf("completed job:result summary was overwritten by retry: %+v", preservedSummary)
+	}
+
+	// Verify mid-replay cancellation does NOT claim or poison unattempted events as "done".
+	t.Run("canceled_replay_does_not_claim_unattempted_events", func(t *testing.T) {
+		cancelStore := newFakeEventStore()
+		cancelStore.addEndpoint(&db.Endpoint{ID: epID, UserID: &userID, Slug: "bulk-ep"})
+		allIDs := make([]string, 0, 10)
+		for i := 0; i < 10; i++ {
+			evID := "evt-cancel-" + string(rune('a'+i))
+			allIDs = append(allIDs, evID)
+			cancelStore.addEvent(&db.Event{
+				ID:         evID,
+				EndpointID: epID,
+				Method:     http.MethodPost,
+				RawBody:    []byte(`{}`),
+				ExpiresAt:  time.Now().Add(time.Hour),
+			})
+		}
+
+		var (
+			firstBatchReady = make(chan struct{})
+			batchCount      atomic.Int32
+			delivered       atomic.Int32
+		)
+		cancelFwd := &fakeForwarder{
+			fn: func(ctx context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+				if batchCount.Add(1) == int32(BulkReplayConcurrency) {
+					close(firstBatchReady)
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(2 * time.Second):
+					delivered.Add(1)
+					return &tunnel.ForwardResult{StatusCode: 200, AttemptStatus: "success"}, nil
+				}
+			},
+		}
+		cancelFwd.online.Store(true)
+
+		cancelState := NewMemoryStateStore()
+		cancelExec := NewExecutor(cancelStore, cancelStore, cancelFwd, cancelState)
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, runErr := cancelExec.ExecuteReplay(runCtx, ReplayJobPayload{
+				JobID:      "job_replay_cancel_1",
+				UserID:     userID,
+				EndpointID: epID,
+				EventIDs:   allIDs,
+			})
+			errCh <- runErr
+		}()
+
+		select {
+		case <-firstBatchReady:
+		case <-time.After(time.Second):
+			t.Fatalf("first replay batch did not start")
+		}
+		runCancel()
+
+		if runErr := <-errCh; runErr == nil {
+			t.Fatalf("expected ExecuteReplay to return context error on cancellation")
+		}
+
+		failedRec, rErr := cancelState.GetJobRecord(context.Background(), "job_replay_cancel_1")
+		if rErr != nil || failedRec.Status != StatusFailed || failedRec.CompletedAt == nil {
+			t.Fatalf("expected StatusFailed with CompletedAt on canceled replay, got rec=%+v err=%v", failedRec, rErr)
+		}
+
+		unclaimed := 0
+		for _, id := range allIDs {
+			if replayClaimValue(cancelState, "job_replay_cancel_1", id) == "" {
+				unclaimed++
+			}
+		}
+		if unclaimed == 0 {
+			t.Fatalf("expected unattempted events to remain unclaimed after cancellation, got unclaimed=0")
+		}
+
+		// Retry on fresh context delivers all remaining unclaimed events cleanly.
+		cancelFwd.fn = func(_ context.Context, _ string, _ tunnel.RequestFrame) (*tunnel.ForwardResult, error) {
+			delivered.Add(1)
+			return &tunnel.ForwardResult{StatusCode: 200, AttemptStatus: "success"}, nil
+		}
+		retrySum, retryErr := cancelExec.ExecuteReplay(context.Background(), ReplayJobPayload{
+			JobID:      "job_replay_cancel_1",
+			UserID:     userID,
+			EndpointID: epID,
+			EventIDs:   allIDs,
+		})
+		if retryErr != nil {
+			t.Fatalf("retry after canceled replay failed: %v", retryErr)
+		}
+		if retrySum.Succeeded != unclaimed || retrySum.SkippedDuplicate != len(allIDs)-unclaimed {
+			t.Fatalf("expected retry to deliver %d remaining events and skip %d duplicates, got %+v",
+				unclaimed, len(allIDs)-unclaimed, retrySum)
+		}
+		finalRec, fErr := cancelState.GetJobRecord(context.Background(), "job_replay_cancel_1")
+		if fErr != nil || finalRec.Status != StatusCompleted {
+			t.Fatalf("expected StatusCompleted after retry finished remaining events, got rec=%+v err=%v", finalRec, fErr)
+		}
+	})
 }
